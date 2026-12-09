@@ -1,0 +1,25 @@
+{
+  "_meta": {
+    "description": "Unambiguous GCP service-name aliases used by merge_mappings.py. Key = lowercased, whitespace-trimmed name a mapper/LLM may emit; value = the exact service_name in data/catalog.duckdb (skus.service_name). Only pure renames belong here. Do NOT add entries that change the priced product (e.g. Memorystore for Valkey -> Redis): those need a decision, and the row is deliberately downgraded to passthrough and logged instead. When a row carries a gcp_sku_id that exists in the catalog, the catalog's service for that SKU wins over this table.",
+    "verified_against": "data/catalog.duckdb skus.service_name (tests/test_service_aliases.py asserts every value exists)"
+  },
+  "cloud kms": "Cloud Key Management Service (KMS)",
+  "google cloud kms": "Cloud Key Management Service (KMS)",
+  "kms": "Cloud Key Management Service (KMS)",
+  "cloud key management service": "Cloud Key Management Service (KMS)",
+  "cloud key management service (cloud kms)": "Cloud Key Management Service (KMS)",
+  "memorystore for redis": "Cloud Memorystore for Redis",
+  "google cloud memorystore for redis": "Cloud Memorystore for Redis",
+  "memorystore for memcached": "Cloud Memorystore for Memcached",
+  "google cloud memorystore for memcached": "Cloud Memorystore for Memcached",
+  "pub/sub": "Cloud Pub/Sub",
+  "pubsub": "Cloud Pub/Sub",
+  "google cloud pub/sub": "Cloud Pub/Sub",
+  "dataflow": "Cloud Dataflow",
+  "cloud dataproc": "Dataproc",
+  "firestore": "Cloud Firestore",
+  "bigtable": "Cloud Bigtable",
+  "cloud secret manager": "Secret Manager",
+  "cloud workflows": "Workflows",
+  "google kubernetes engine": "Kubernetes Engine"
+}

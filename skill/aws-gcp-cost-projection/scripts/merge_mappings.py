@@ -37,17 +37,19 @@ from synthetic_skus import SYNTHETIC_SKU_IDS
 from resolve_sku import (
     get_valid_catalog_services,
     get_valid_catalog_skus,
+    get_catalog_connection,
     resolve_intent_to_sku,
     CATALOG_DB,
 )
 import passthrough_reasons as _pr
 import row_state as _rs
 try:
-    from diagnostics import diag, WARN, ERROR
+    from diagnostics import diag, WARN, ERROR, INFO
 except (ImportError, ModuleNotFoundError):  # pragma: no cover
     def diag(*a, **k): pass
     WARN = "warn"
     ERROR = "error"
+    INFO = "info"
 
 # Columns that appear in a mapping record.
 # Order matches the INSERT statement.
@@ -89,6 +91,46 @@ def _coerce_bool(val: any, default: bool = False) -> bool:
     if s in ("false", "0", "no", "f", ""):
         return False
     return default
+
+
+def load_service_aliases() -> dict[str, str]:
+    """Load data/service_aliases.json: lowercased alias -> canonical catalog service_name.
+
+    Honours SKILL_DIR (like config_loader.py), else resolves relative to this script.
+    Returns {} (and logs) if the file is missing/unreadable; never raises.
+    """
+    skill_dir = os.environ.get("SKILL_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(skill_dir, "data", "service_aliases.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as e:
+        print(f"WARNING: could not load service aliases {path}: {e}", file=sys.stderr)
+        return {}
+    return {
+        str(k).strip().lower(): v
+        for k, v in raw.items()
+        if not str(k).startswith("_") and isinstance(v, str)
+    }
+
+
+def _load_sku_meta(sku_ids: set[str]) -> dict[str, tuple[str, list[str]]]:
+    """sku_id -> (catalog service_name, service_regions) for the given ids, in one
+    query against the shared catalog connection. {} if the catalog is unavailable."""
+    if not sku_ids:
+        return {}
+    try:
+        conn = get_catalog_connection()
+        if conn is None:
+            return {}
+        rows = conn.execute(
+            "SELECT sku_id, service_name, service_regions FROM skus WHERE list_contains(?, sku_id)",
+            [sorted(sku_ids)],
+        ).fetchall()
+        return {r[0]: (r[1], list(r[2] or [])) for r in rows}
+    except Exception as e:
+        print(f"WARNING: could not load catalog SKU metadata: {e}", file=sys.stderr)
+        return {}
 
 
 def validate_row(
@@ -155,6 +197,9 @@ def validate_row(
         ),
         "_source_file": r.get("_source_file"),
         "decided_by": r.get("decided_by"),
+        # carry a deterministic mapper's declared reason
+        # through the whitelist (LLM-group files are stripped in load_mappings).
+        "passthrough_reason": r.get("passthrough_reason"),
     }
 
     clean_row = _normalize_incoming_row(clean_row)
@@ -184,10 +229,19 @@ def _normalize_incoming_row(r: dict) -> dict:
     return row
 
 
+# Deterministic writers into the mappings dir (see apply_commitment_ignores.py,
+# classify_mechanics.py refresh_store). Per-group files from apply_static_mappings.py
+# share the `{group}_mappings.json` naming with LLM output, so name alone cannot
+# identify them; their rows carry decided_by="apply_static_mappings.py" instead.
+_DETERMINISTIC_FILE_GROUPS = {"commitment_discount", "negative_cost", "refresh"}
+_DETERMINISTIC_DECIDERS = {"apply_static_mappings.py", "refresh_store"}
+
+
 def load_mappings(mappings_dir: str) -> tuple[list[dict], list[str]]:
     """Return (all_rows, missing_groups)."""
     manifest_path = os.path.join(os.path.dirname(mappings_dir.rstrip("/")), "phase2_manifest.json")
     expected_groups: list[str] = []
+    manifest_ok = False
     if os.path.exists(manifest_path):
         try:
             manifest = json.load(open(manifest_path, encoding="utf-8"))
@@ -195,6 +249,7 @@ def load_mappings(mappings_dir: str) -> tuple[list[dict], list[str]]:
                 g for g, meta in manifest.items()
                 if not g.startswith("_") and isinstance(meta, dict) and meta.get("needs_llm", True)
             ]
+            manifest_ok = True
         except Exception:
             pass
 
@@ -209,9 +264,32 @@ def load_mappings(mappings_dir: str) -> tuple[list[dict], list[str]]:
             if not isinstance(rows, list):
                 print(f"WARNING: {fname} is not a JSON array — skipping", file=sys.stderr)
                 continue
+            _group = fname.replace("_mappings.json", "")
+            _is_llm_file = _group in expected_groups
+            _stripped = 0
             for r in rows:
                 if isinstance(r, dict) and "_source_file" not in r:
                     r["_source_file"] = fname
+                if not isinstance(r, dict):
+                    continue
+                # an LLM-authored file may never declare a reason. With a readable
+                # manifest the LLM groups are known by name. Without one we cannot
+                # tell, so fail CLOSED: keep a reason only on files/rows that are
+                # positively identified as deterministic writers.
+                if manifest_ok:
+                    # A group the manifest lists as needs_llm can still contain rows
+                    # written by apply_static_mappings.py (compute_breakdown, managed_db,
+                    # ...): those carry decided_by and keep their declared reason.
+                    strip = _is_llm_file and r.get("decided_by") not in _DETERMINISTIC_DECIDERS
+                else:
+                    strip = not (_group in _DETERMINISTIC_FILE_GROUPS
+                                 or r.get("decided_by") in _DETERMINISTIC_DECIDERS)
+                if strip and r.pop("passthrough_reason", None) is not None:
+                    _stripped += 1
+            if _stripped and not manifest_ok:
+                print(f"WARNING: phase2_manifest.json missing/unreadable; stripped "
+                      f"passthrough_reason from {_stripped} row(s) in {fname} "
+                      f"(not a known deterministic mapper file)", file=sys.stderr)
             all_rows.extend(rows)
         except Exception as e:
             print(f"WARNING: could not read {fname}: {e}", file=sys.stderr)
@@ -222,6 +300,32 @@ def load_mappings(mappings_dir: str) -> tuple[list[dict], list[str]]:
             missing.append(g)
 
     return all_rows, missing
+
+
+_FINDING_DIAG = {
+    # kind -> (diag code, level, what happened)
+    "service_downgrade": ("merge_service_downgrade", WARN, "mapped rows downgraded to passthrough: service not in catalog"),
+    "sku_unresolved": ("merge_sku_unresolved", WARN, "mapped rows downgraded to passthrough: no catalog SKU"),
+    "sku_unknown": ("merge_sku_unknown", WARN, "mapped rows downgraded to passthrough: gcp_sku_id not in catalog"),
+    "service_unknown": ("merge_service_unknown", WARN, "rows carry a service name not in the catalog"),
+    "reason_invalid": ("merge_reason_invalid", WARN, "passthrough_reason outside the enum, stored as unclassified"),
+    "region_mismatch": ("merge_region_mismatch", WARN, "SKU not offered in the row's gcp_region (not changed)"),
+    "sku_service_mismatch": ("merge_sku_service_mismatch", INFO, "row service differs from the catalog service of its SKU (not changed)"),
+    "service_aliased": ("merge_service_aliased", INFO, "service name resolved through data/service_aliases.json"),
+    "sku_resolved_with_note": ("merge_sku_resolved_note", INFO, "SKU resolved with a resolver note (confidence capped)"),
+    "service_from_sku": ("merge_service_from_sku", INFO, "service name taken from the catalog service of the row's SKU"),
+}
+
+
+def _emit_finding_diags(findings: dict) -> None:
+    """One [diag] event per finding kind per run (rows + usd)."""
+    for kind, items in findings.items():
+        if not items:
+            continue
+        code, level, msg = _FINDING_DIAG.get(kind, ("merge_" + kind, WARN, kind))
+        usd = sum(u for _, u in items)
+        diag(level, code, "merge_mappings.py", f"{len(items)} row(s) {msg}",
+             rows=len(items), usd=usd, detail={"kind": kind, "sample_keys": [k for k, _ in items[:10]]})
 
 
 def ensure_table(con: duckdb.DuckDBPyConnection) -> None:
@@ -331,18 +435,72 @@ def main() -> None:
                     r["mapper_note"] = f"{existing} {note}".strip()
                 unvalidated_skus_count += 1
 
+    # ---- merge-time validation (C) -------------------------------------
+    # Every finding is an internal log line ("[merge-validate] kind=... key=...
+    # src=... detail=...") plus one [diag] summary per kind. Never user-facing,
+    # never aborts the run.
+    findings: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    _MAX_LINES_PER_KIND = 200
+    row_usd: dict[str, float] = {}
+    try:
+        _ccols = {c[1] for c in con.execute("PRAGMA table_info('aws_li_catalog')").fetchall()}
+        if "aws_amortized_cost" in _ccols:
+            row_usd = {k: float(v or 0.0) for k, v in
+                       con.execute("SELECT aws_li_key, aws_amortized_cost FROM aws_li_catalog").fetchall() if k}
+    except Exception:
+        row_usd = {}
+
+    def _finding(kind: str, r: dict, detail: str) -> None:
+        key = r.get("aws_li_key")
+        findings[kind].append((key, row_usd.get(key, 0.0)))
+        if len(findings[kind]) <= _MAX_LINES_PER_KIND:
+            print(f"[merge-validate] kind={kind} key={key} src={r.get('_source_file')} detail={detail}",
+                  file=sys.stderr)
+
+    def _downgrade(r: dict, kind: str, note: str, detail: str) -> None:
+        """map/break_down -> passthrough, owned by this script and counted as a DEFECT."""
+        r["strategy"] = "passthrough"
+        r["gcp_sku_id"] = None
+        r["mapping_confidence"] = min(r.get("mapping_confidence", 0.5), 0.4)
+        # `note` is internal; it goes to the [merge-validate] log only (mapper_note is
+        # rendered in the customer report).
+        r["passthrough_reason"] = "unresolved_sku"
+        r["decided_by"] = "merge_mappings.py"
+        _finding(kind, r, f"{detail} note={note}")
+
+    aliases = load_service_aliases()
+    sku_meta = _load_sku_meta({r["gcp_sku_id"] for r in clean_rows if r.get("gcp_sku_id")}) if sku_validation_ran else {}
+
     # G-1 & G-1b: Intent resolution and SKU validation
     nulled_count = 0
     for r in clean_rows:
         svc = r.get("gcp_service")
+        is_mapped = r.get("strategy") in ("map", "break_down")
+        # Name resolution order: (1) catalog service of the row's own SKU id is
+        # authoritative; (2) data/service_aliases.json; (3) downgrade.
+        if valid_services and svc and svc not in valid_services:
+            sku_svc = (sku_meta.get(r.get("gcp_sku_id")) or (None, []))[0] if is_mapped else None
+            _canon = aliases.get(svc.strip().lower())
+            if sku_svc and sku_svc in valid_services:
+                _finding("service_from_sku", r, f"'{svc}' -> '{sku_svc}' (sku {r.get('gcp_sku_id')})")
+                svc = r["gcp_service"] = sku_svc
+            elif _canon and _canon in valid_services:
+                _finding("service_aliased", r, f"'{svc}' -> '{_canon}'")
+                svc = r["gcp_service"] = _canon
+        elif valid_services and svc and is_mapped and r.get("gcp_sku_id") in sku_meta:
+            sku_svc = sku_meta[r["gcp_sku_id"]][0]
+            if sku_svc and sku_svc != svc:
+                # Report only: user-facing names (e.g. Cloud DNS) legitimately differ
+                # from the billing-catalog service (Networking).
+                _finding("sku_service_mismatch", r, f"row service '{svc}' vs catalog '{sku_svc}' for sku {r.get('gcp_sku_id')}")
+
         # Validate gcp_service against catalog if available
         if valid_services and svc and svc not in valid_services:
-            if r.get("strategy") in ("map", "break_down"):
-                r["strategy"] = "passthrough"
-                r["gcp_sku_id"] = None
-                r["mapping_confidence"] = min(r.get("mapping_confidence", 0.5), 0.4)
-                note = f"[invalid-service: '{svc}' not in catalog services; downgraded to passthrough]"
-                r["projection_note"] = f"{r.get('projection_note') or ''} {note}".strip()
+            if is_mapped:
+                _downgrade(r, "service_downgrade", f"[downgraded: service '{svc}' not in catalog]",
+                           f"map->passthrough service='{svc}'")
+            else:
+                _finding("service_unknown", r, f"service '{svc}' not in catalog (strategy={r.get('strategy')})")
 
         # Handle SKU ID resolution / guardrail
         if r.get("strategy") in ("map", "break_down"):
@@ -363,24 +521,25 @@ def main() -> None:
                         r["gcp_sku_unit"] = res.unit
                     if res.note:
                         r["mapping_confidence"] = min(r.get("mapping_confidence", 0.5), 0.5)
-                        r["projection_note"] = f"{r.get('projection_note') or ''} {res.note}".strip()
+                        # resolver diagnostics are internal: log, never customer-visible
+                        _finding("sku_resolved_with_note", r, str(res.note))
                 else:
                     # Unit mismatch or no matching SKU -> passthrough + loud note
-                    r["strategy"] = "passthrough"
-                    r["gcp_sku_id"] = None
-                    r["mapping_confidence"] = min(r.get("mapping_confidence", 0.5), 0.4)
                     note = res.note or f"[no-catalog-sku: no catalog SKU for '{r.get('gcp_sku_name')}'; downgraded to passthrough]"
-                    r["projection_note"] = f"{r.get('projection_note') or ''} {note}".strip()
+                    _downgrade(r, "sku_unresolved", note, f"no catalog SKU for '{r.get('gcp_sku_name')}'")
             elif sku:
                 # Existing SKU ID -> validate against catalog / synthetic whitelist
                 if sku_validation_ran and sku not in valid_skus and sku not in SYNTHETIC_SKU_IDS:
                     print(f"  INVALID SKU nulled: {sku!r} on {r.get('aws_li_key')} — not in catalog", file=sys.stderr)
-                    r["gcp_sku_id"] = None
-                    r["strategy"] = "passthrough"
-                    r["mapping_confidence"] = min(r.get("mapping_confidence", 0.5), 0.4)
                     note = f"[fabricated-sku: '{sku}' not in catalog; downgraded to passthrough]"
-                    r["projection_note"] = f"{r.get('projection_note') or ''} {note}".strip()
+                    _downgrade(r, "sku_unknown", note, f"sku '{sku}' not in catalog")
                     nulled_count += 1
+                elif sku in sku_meta:
+                    # Region plausibility: only checkable when the catalog lists regions.
+                    reg = r.get("gcp_region")
+                    regs = sku_meta[sku][1]
+                    if reg and regs and reg not in regs and "global" not in regs:
+                        _finding("region_mismatch", r, f"sku {sku} not offered in '{reg}'")
 
     # Deduplication pass 1: exact (aws_li_key, component) duplicates
     seen: dict[tuple, dict] = {}
@@ -436,7 +595,11 @@ def main() -> None:
                         "WARNING: unknown passthrough_reason "
                         + repr(_reason) + " on " + str(row_dict.get("aws_li_key"))
                         + " -> unclassified", file=sys.stderr)
+                    _finding("reason_invalid", row_dict, f"passthrough_reason {_reason!r} -> unclassified")
                 row_dict["passthrough_reason"] = _pr.UNCLASSIFIED
+        else:
+            # A reason only describes a passthrough; mapped/ignored rows store NULL.
+            row_dict["passthrough_reason"] = None
         # projection_note is GENERATED by render_notes.py from state fields.
         # A mapper's or the LLM's own explanatory text is preserved here, shown
         # in the rendered note, and never matched against. See WORKORDER §0.
@@ -452,9 +615,12 @@ def main() -> None:
         else:
             row_dict["review_flags"] = None
 
+        # One owner per row: whoever wrote it, else the file it came from, else us.
         if not row_dict.get("decided_by"):
             row_dict["decided_by"] = row_dict.get("_source_file") or "merge_mappings.py"
         records.append(tuple(row_dict.get(col) for col in COLUMNS))
+
+    _emit_finding_diags(findings)
 
     # M-1: Atomic transaction with UPSERT semantics (never clobber existing retry/direct inserts)
     con.execute("BEGIN TRANSACTION")

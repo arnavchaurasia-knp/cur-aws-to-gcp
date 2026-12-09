@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.join(SKILL_DIR, "scripts"))
 from schema_contract import mapping_columns
 from apply_static_mappings import resolve_sku, intentional_passthrough_exclude_clause, _strict_resolve_sku
 from config_loader import load_data_config as _cfg
+import passthrough_reasons as _pr
 
 JOB_DIR         = os.getcwd()
 DB_PATH         = os.path.join(JOB_DIR, "projection-audit", "projection.duckdb")
@@ -36,6 +37,40 @@ CANDIDATES_FILE = os.path.join(JOB_DIR, "review_candidates.json")
 # Passthrough rows below this cost are not worth the LLM's time.
 # Increase to reduce review volume; decrease to catch more edge cases.
 _PASSTHROUGH_MATERIALITY_USD = _cfg("review-config").get("passthrough_materiality_usd", 5.0)
+
+
+# Mirror of the Go gate predicate (internal/jobs/orchestrate.go:
+# illegalPassthroughWhere, aliases c = aws_li_catalog, m = aws_li_to_gcp_li).
+# Rows matching it are what the no_illegal_passthroughs gate counts, so they are
+# ALWAYS flagged here (no materiality / legacy-note filter): the Phase 3 LLM and
+# the gate's retry prompt must never be asked to fix a row review_flags.md did
+# not show. tests/test_auto_review_gate_parity.py runs the real Go SQL against
+# this fragment on a DuckDB fixture; keep the two in sync.
+GATE_PRODUCT_SCOPE_SQL = (
+    "(c.product ILIKE '%Elastic Compute Cloud%' "
+    "OR c.product ILIKE '%Elastic Block Store%' "
+    "OR c.product ILIKE '%Relational Database%' "
+    "OR c.product ILIKE '%Aurora%' "
+    "OR c.product ILIKE '%ElastiCache%' "
+    "OR c.product ILIKE '%Simple Storage%' "
+    "OR c.product ILIKE '%Load Balanc%')"
+)
+
+
+def gate_predicate_sql():
+    """SQL predicate identical in meaning to the Go no_illegal_passthroughs WHERE."""
+    return (
+        "m.strategy = 'passthrough' "
+        "AND c.is_workload "
+        f"AND {GATE_PRODUCT_SCOPE_SQL} "
+        "AND COALESCE(c.product, '') NOT ILIKE '%NatGateway%' "
+        "AND COALESCE(c.product, '') NOT ILIKE '%Nat:%' "
+        "AND COALESCE(m.projection_note, '') NOT ILIKE '%forced via assumption%' "
+        "AND (COALESCE(NULLIF(TRIM(m.passthrough_reason), ''), '') NOT IN ("
+        + _pr.sql_in_list(_pr.INTENTIONAL_REASONS) + ") "
+        "OR (COALESCE(NULLIF(TRIM(m.passthrough_reason), ''), '') = 'no_rate_in_region' "
+        "AND (c.gcp_region IS NULL OR LOWER(TRIM(c.gcp_region)) IN ('', 'global', 'unknown'))))"
+    )
 
 
 def main():
@@ -63,17 +98,32 @@ def main():
     note_exclude = intentional_passthrough_exclude_clause("m.projection_note")
     cols = mapping_columns(conn)
     reprice_cond = "OR m.strategy = 'needs_reprice'" + (" OR m.needs_reprice = TRUE" if "needs_reprice" in cols else "")
+    cat_cols0 = {c[1].lower() for c in conn.execute("PRAGMA table_info('aws_li_catalog')").fetchall()}
+    aws_region_sel = "c.aws_region" if "aws_region" in cat_cols0 else "NULL"
+    reason_sel = "m.passthrough_reason" if "passthrough_reason" in cols else "NULL"
+    # Flagged = gate rows (always) UNION the broader materiality-based review set.
+    # Gate rows are in the gate's mappable-service scope with a non-intentional
+    # reason; the broad set additionally covers any other workload passthrough
+    # above the materiality threshold that no mapper declared intentional.
+    gate_pred = gate_predicate_sql() if "passthrough_reason" in cols else "FALSE"
     illegal_rows = conn.execute(f"""
         SELECT c.aws_li_key, c.product, c.usage_type, c.operation,
                ROUND(c.aws_amortized_cost, 2) AS cost,
                c.gcp_region,
-               m.gcp_service, m.gcp_sku_name, m.gcp_sku_id, m.projection_note
+               m.gcp_service, m.gcp_sku_name, m.gcp_sku_id, m.projection_note,
+               {aws_region_sel} AS aws_region, {reason_sel} AS passthrough_reason
         FROM aws_li_catalog c JOIN aws_li_to_gcp_li m USING(aws_li_key)
-        WHERE (m.strategy = 'passthrough' {reprice_cond})
-          AND c.is_workload
-          AND c.aws_amortized_cost >= {_PASSTHROUGH_MATERIALITY_USD}
-          AND {note_exclude}
-        ORDER BY c.aws_amortized_cost DESC
+        WHERE (
+            ({gate_pred})
+            OR (
+              (m.strategy = 'passthrough' {reprice_cond})
+              AND c.is_workload
+              AND c.aws_amortized_cost >= {_PASSTHROUGH_MATERIALITY_USD}
+              AND {note_exclude}
+              AND COALESCE(m.projection_note, '') NOT ILIKE '%forced via assumption%'
+            )
+        )
+        ORDER BY c.aws_amortized_cost DESC, c.aws_li_key
     """).fetchall()
 
 
@@ -325,10 +375,13 @@ def main():
 
         f.write("Return `review_fixes.json` — a JSON array:\n")
         f.write('```json\n[{"aws_li_key": "...", "decision": "confirm|override|veto",\n'
+                '  "gcp_service": "...", "strategy": "map",\n'
                 '  "gcp_sku_id": "...", "gcp_sku_name": "...",\n'
                 '  "unit_multiplier": 4.0, "component": "core", "reason": "..."}]\n```\n\n')
         f.write("- `confirm`: apply the pre-computed candidate as-is\n")
-        f.write("- `override`: supply your own values\n")
+        f.write("- `override`: supply your own values; to re-map a row include `gcp_service` "
+                "(+ `gcp_sku_id`/`gcp_sku_name`); to only change strategy include `strategy`. "
+                "SKUs must come from the row's GCP region.\n")
         f.write("- `veto`: skip (document why in reason)\n\n")
         f.write("---\n\n")
 
@@ -349,6 +402,9 @@ def main():
                 f.write(f"- **Usage type**: {row[2]}\n")
                 f.write(f"- **Operation**: {row[3]}\n")
                 f.write(f"- **AWS cost**: ${row[4]}\n")
+                f.write(f"- **AWS region**: {row[10]}\n")
+                f.write(f"- **GCP region** (pick SKUs only from here): {row[5]}\n")
+                f.write(f"- **passthrough_reason**: {row[11] or '(none)'}\n")
                 f.write(f"- **Current gcp_service**: {row[6]!r}\n")
                 f.write(f"- **Current gcp_sku_name**: {row[7]!r}\n")
                 if row[9]:

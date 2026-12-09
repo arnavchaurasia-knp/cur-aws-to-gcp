@@ -3,6 +3,12 @@
 
 Loads data/passthrough_reasons.json and exposes the enum plus the
 intentional/defect split. Import this instead of hardcoding reason strings.
+
+This module is layer 1 of an ISOLATED passthrough-reason pipeline. Before
+adding any new mechanism that stamps or re-infers passthrough_reason, read
+"Passthrough-reason pipeline is ISOLATED" in AGENTS.md — stamping belongs in
+apply_static_mappings.py (mapping time) / passthrough_enforcer.py (operator
+forced) / merge_mappings.py (validation), not in a new wrapper or choke-point.
 """
 import os
 import sys

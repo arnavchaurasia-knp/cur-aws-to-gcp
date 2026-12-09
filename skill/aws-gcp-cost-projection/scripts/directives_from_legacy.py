@@ -34,6 +34,28 @@ try:
 except ImportError:
     duckdb = None
 
+try:
+    from diagnostics import diag as _diag, WARN as _WARN
+except (ImportError, ModuleNotFoundError):  # pragma: no cover
+    _diag = None
+    _WARN = "warn"
+
+
+def _diag_count(code: str, n: int, msg: str) -> None:
+    if _diag is not None:
+        _diag(_WARN, code, "directives_from_legacy.py", f"{n} {msg}", rows=n)
+
+
+def override_in_flagged_set(cands_map: Dict[str, Any], key: str) -> bool:
+    """Is an LLM *override* allowed to touch `key`?
+
+    Same rule as scripts/apply_review_fixes.py (`if candidates and key not in
+    candidates`): review_candidates.json is the authoritative flagged-row list;
+    when it exists and is non-empty an override for any key outside it is
+    out-of-scope. An absent/empty candidates file imposes no restriction.
+    """
+    return not cands_map or key in cands_map
+
 
 def convert_legacy_to_directives(job_dir: str, db_path: Optional[str] = None, con: Optional[Any] = None) -> List[Directive]:
     """Read all legacy override files in job_dir and return equivalent Directive objects."""
@@ -114,6 +136,8 @@ def convert_legacy_to_directives(job_dir: str, db_path: Optional[str] = None, co
                         cands_map = cands_raw
 
             fixes_list = fixes_data if isinstance(fixes_data, list) else fixes_data.get("fixes", [])
+            rejected_ovr = 0
+            dropped_ovr = 0
             for fix in fixes_list:
                 key = fix.get("aws_li_key")
                 if not key:
@@ -151,6 +175,12 @@ def convert_legacy_to_directives(job_dir: str, db_path: Optional[str] = None, co
                         ))
 
                 elif decision == "override":
+                    if not override_in_flagged_set(cands_map, key):
+                        rejected_ovr += 1
+                        print(f"directives_from_legacy: WARNING {key} was never flagged by auto_review.py "
+                              f"(not in review_candidates.json) - out-of-scope review override REJECTED, "
+                              f"row left untouched.", file=sys.stderr)
+                        continue
                     svc = fix.get("gcp_service")
                     strat = fix.get("strategy")
                     if svc:
@@ -178,6 +208,18 @@ def convert_legacy_to_directives(job_dir: str, db_path: Optional[str] = None, co
                             selector={"aws_li_keys": [key]},
                             action={"type": "set_strategy", "value": strat},
                         ))
+                    else:
+                        # Never drop an override silently.
+                        dropped_ovr += 1
+                        print(f"directives_from_legacy: WARNING review override for {key} ignored: "
+                              f"it has neither gcp_service nor a valid strategy "
+                              f"(fields: {sorted(k for k in fix if k != 'aws_li_key')})", file=sys.stderr)
+            for _n, _code, _msg in (
+                (rejected_ovr, "legacy_override_rejected", "review override(s) rejected: aws_li_key not in the flagged set"),
+                (dropped_ovr, "legacy_override_dropped", "review override(s) dropped: no gcp_service and no valid strategy"),
+            ):
+                if _n:
+                    _diag_count(_code, _n, _msg)
         except Exception as exc:
             print(f"directives_from_legacy: warning reading review_fixes: {exc}", file=sys.stderr)
 

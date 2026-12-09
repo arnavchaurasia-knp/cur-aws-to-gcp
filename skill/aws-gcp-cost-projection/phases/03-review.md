@@ -4,8 +4,10 @@
 
 **Run by:** one **fresh** sub-agent — not one of the mapping agents.
 **Reads:** `review_flags.md` + `review_candidates.json` (written by `auto_review.py` before this phase).
-**Writes:** `review_fixes.json` — the script applies all DB changes; the agent never touches the DB directly for flagged rows.
-**Do NOT:** re-run Phase 2 scripts, do broad `SELECT *` queries, or write SQL UPDATEs for rows listed in `review_flags.md`.
+**Writes:** `review_fixes.json` — the script applies all DB changes; the agent never modifies the DB.
+**Allowed:** read-only inspection (read `review_flags.md`; a read-only `SELECT` for a flagged `aws_li_key` if its context is insufficient). Any inspection MUST open the DB with `duckdb.connect(path, read_only=True)` (or the duckdb CLI with `-readonly`); a read-write open can lock the DB for the post-LLM scripts.
+**Do NOT:** re-run Phase 2 scripts, run broad `SELECT *` scans, or write any SQL INSERT/UPDATE/DELETE. ALL changes go through `review_fixes.json` only. The gate-failure retry prompt follows the same protocol and lists the exact rows to decide.
+**Region:** pick SKUs ONLY from the row's own `gcp_region` (shown per row in `review_flags.md`); a SKU from another region is wrong even if the name matches.
 
 ---
 
@@ -70,6 +72,7 @@ For **every** flagged row in `review_flags.md`, emit one entry:
     "gcp_sku_id": "XXXX-YYYY-ZZZZ",
     "gcp_sku_name": "N2 Instance Core running in us-east4",
     "gcp_service": "Compute Engine",
+    "component": "core",
     "reason": "candidate SKU was wrong region — found correct one via find-sku.sh"
   },
   {
@@ -79,6 +82,18 @@ For **every** flagged row in `review_flags.md`, emit one entry:
   }
 ]
 ```
+
+**Fields honoured** (by `apply_review_fixes.py` and the directive layer `directives_from_legacy.py`):
+
+| Field | Used for |
+|---|---|
+| `aws_li_key` (required) | must be a key listed in `review_flags.md`; others are rejected |
+| `decision` (required) | `confirm` / `override` / `veto` |
+| `gcp_service` | **override**: target GCP service. The directive layer only honours an override that has `gcp_service` OR `strategy`; an override with neither is dropped (a warning is logged) |
+| `strategy` | **override**: `map` / `break_down` / `passthrough` / `ignore` — use when only the strategy changes |
+| `gcp_sku_id` + `gcp_sku_name` | **override**: the SKU to apply (both required together; ID format `XXXX-XXXX-XXXX`, from the row's `gcp_region`) |
+| `unit_multiplier`, `component` | **override**: quantity fix (vCPU count for `core`, RAM GiB for `ram`); `component` selects which row |
+| `reason` | recorded in the notes; always fill it |
 
 **Decision rules:**
 

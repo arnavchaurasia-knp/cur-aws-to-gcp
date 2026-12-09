@@ -60,6 +60,13 @@ type phaseSpec struct {
 	// of violations). Empty CheckSQL skips the gate.
 	CheckName string `json:"check_name,omitempty"`
 	CheckSQL  string `json:"check_sql,omitempty"`
+	// CheckKeysSQL (optional): a SELECT listing the rows CheckSQL counts. The
+	// FIRST column must be the row key (aws_li_key); remaining columns are
+	// shown to the retry agent as context. When set, the LLM retry prompt lists
+	// the exact violating rows (capped) instead of the vague "find the rows"
+	// wording, so the agent never has to rediscover them. Keep its WHERE clause
+	// byte-identical to CheckSQL's (build both from one shared fragment).
+	CheckKeysSQL string `json:"check_keys_sql,omitempty"`
 	// RepairScripts: deterministic repair run when CheckSQL fails, BEFORE any
 	// LLM retry. Each entry is a script (same "?"-soft / "$DB" syntax as
 	// Pre/PostLLMScripts). The orchestrator runs them, then re-evaluates the
@@ -73,6 +80,80 @@ type phaseSpec struct {
 	// AFTER the LLM retry (the model should attempt real mappings first).
 	RepairScripts []string `json:"repair_scripts,omitempty"`
 }
+
+// intentionalPassthroughReasons mirrors the kind="intentional" entries of
+// data/passthrough_reasons.json (the closed enum owned by
+// scripts/passthrough_reasons.py). A passthrough row carrying one of these is
+// the correct final answer and must never trip no_illegal_passthroughs.
+// TestIntentionalPassthroughReasonsMatchJSON fails if this list drifts from
+// the JSON, so edit the JSON first and then this list.
+var intentionalPassthroughReasons = []string{
+	"operator_assumption",
+	"no_gcp_equivalent",
+	"unit_model_mismatch",
+	"accelerator_manual_sizing",
+	"service_policy_review",
+	"family_not_available_in_region",
+	"no_rate_in_region",
+}
+
+// illegalPassthroughWhere is the single predicate for the no_illegal_passthroughs
+// gate (aliases: c = aws_li_catalog, m = aws_li_to_gcp_li). Choice: the gate
+// requires BOTH (a) the product is a "mappable service" with a clear, direct
+// GCP equivalent (scope filter, kept from the original gate so CloudWatch,
+// Lambda, Data Transfer, Marketplace etc. never trip it) AND (b) the row's
+// passthrough_reason is not an intentional one. Exception: 'no_rate_in_region'
+// is only a valid claim when the row has a real gcp_region; with a NULL / empty /
+// 'global' / 'unknown' region the claim is meaningless and the row is flagged.
+// Reason validity decides; the
+// product list only bounds the scope. NULL / empty / unknown / 'unclassified'
+// / defect reasons all count as violations (fail loudly on undeclared rows).
+// Still exempt: non-workload rows, NAT gateway rows (multi-component, Cloud NAT
+// passthrough) and operator-forced rows whose note says "forced via assumption"
+// (passthrough_enforcer stamps those; kept as a safety net for DBs where the
+// enforcer has not stamped the reason yet).
+// scripts/auto_review.py duplicates this predicate (GATE_PRED_SQL) so the rows
+// the LLM is told to fix are the rows it was shown; tests/test_auto_review_gate_parity.py
+// runs THIS SQL (dumped by TestDumpIllegalPassthroughSQL) against the Python side.
+func illegalPassthroughWhere() string {
+	quoted := make([]string, len(intentionalPassthroughReasons))
+	for i, r := range intentionalPassthroughReasons {
+		quoted[i] = "'" + r + "'"
+	}
+	return "m.strategy = 'passthrough' " +
+		"AND c.is_workload " +
+		"AND (c.product ILIKE '%Elastic Compute Cloud%' " +
+		"OR c.product ILIKE '%Elastic Block Store%' " +
+		"OR c.product ILIKE '%Relational Database%' " +
+		"OR c.product ILIKE '%Aurora%' " +
+		"OR c.product ILIKE '%ElastiCache%' " +
+		"OR c.product ILIKE '%Simple Storage%' " +
+		"OR c.product ILIKE '%Load Balanc%') " +
+		"AND COALESCE(c.product, '') NOT ILIKE '%NatGateway%' " +
+		"AND COALESCE(c.product, '') NOT ILIKE '%Nat:%' " +
+		"AND COALESCE(m.projection_note, '') NOT ILIKE '%forced via assumption%' " +
+		"AND (COALESCE(NULLIF(TRIM(m.passthrough_reason), ''), '') NOT IN (" + strings.Join(quoted, ", ") + ") " +
+		"OR (COALESCE(NULLIF(TRIM(m.passthrough_reason), ''), '') = 'no_rate_in_region' " +
+		"AND (c.gcp_region IS NULL OR LOWER(TRIM(c.gcp_region)) IN ('', 'global', 'unknown'))))"
+}
+
+func illegalPassthroughCountSQL() string {
+	return "SELECT count(*) FROM aws_li_catalog c " +
+		"JOIN aws_li_to_gcp_li m USING(aws_li_key) " +
+		"WHERE " + illegalPassthroughWhere()
+}
+
+// illegalPassthroughKeysSQL lists the rows counted by illegalPassthroughCountSQL.
+// First column is the key; the rest is context for the retry prompt.
+func illegalPassthroughKeysSQL() string {
+	return "SELECT c.aws_li_key, c.product, c.aws_region, c.gcp_region, m.strategy, " +
+		"COALESCE(NULLIF(TRIM(m.passthrough_reason), ''), '(none)') AS passthrough_reason, " +
+		"ROUND(c.aws_amortized_cost, 2) AS aws_cost " +
+		"FROM aws_li_catalog c JOIN aws_li_to_gcp_li m USING(aws_li_key) " +
+		"WHERE " + illegalPassthroughWhere() + " " +
+		"ORDER BY c.aws_amortized_cost DESC, c.aws_li_key"
+}
+
 
 // phaseSpecs returns the six per-phase prompts + their deterministic gates.
 func isDirectiveLayerEnabled() bool {
@@ -362,8 +443,12 @@ func phaseSpecs(inputExt string) []phaseSpec {
 				"    candidate fix and a confidence label (HIGH / LOW / NONE).\n\n" +
 				"YOUR ONLY JOB: read review_flags.md and write review_fixes.json.\n\n" +
 				"MANDATORY STEPS — follow exactly in this order:\n" +
-				"1. Read review_flags.md. This is the ONLY input you need.\n" +
-				"   DO NOT query the database. DO NOT re-scan mappings. DO NOT run SQL.\n" +
+				"1. Read review_flags.md. It is the input you need and defines the ONLY rows in scope.\n" +
+				"   You may run read-only SELECTs for a flagged aws_li_key if its context is\n" +
+				"   insufficient, but never modify the database, re-scan mappings, or run broad\n" +
+				"   queries. ALL changes are made ONLY by writing review_fixes.json.\n" +
+				"   Any inspection MUST open the DB with duckdb.connect(path, read_only=True) (or the\n" +
+				"   duckdb CLI with -readonly): a read-write open can lock the DB for the post-LLM scripts.\n" +
 				"2. For each flagged aws_li_key, decide:\n" +
 				"   • Read the row's existing projection_note FIRST, if one is shown. It is the\n" +
 				"     deterministic mapper's own stated reason for the choice it made — a region\n" +
@@ -381,13 +466,19 @@ func phaseSpecs(inputExt string) []phaseSpec {
 				"   • NONE (no candidate): reason from product/usage_type, supply gcp_sku_id + gcp_sku_name.\n" +
 				"3. Write review_fixes.json — a JSON array, one object per flagged row:\n" +
 				"   [{\"aws_li_key\": \"...\", \"decision\": \"confirm|override|veto\",\n" +
+				"     \"gcp_service\": \"Compute Engine\", \"strategy\": \"map\",\n" +
 				"     \"gcp_sku_id\": \"...\", \"gcp_sku_name\": \"...\",\n" +
 				"     \"unit_multiplier\": 4.0, \"component\": \"core\", \"reason\": \"...\"}]\n" +
 				"   confirm  → apply the pre-computed candidate as-is\n" +
-				"   override → supply your own values (include gcp_sku_id+gcp_sku_name and/or unit_multiplier)\n" +
-				"   veto     → leave unchanged (document why in reason)\n\n" +
+				"   override → supply your own values. To re-map a row include gcp_service (the\n" +
+				"              target service) plus gcp_sku_id+gcp_sku_name; to only change the\n" +
+				"              strategy include strategy (map|break_down|passthrough|ignore); to only\n" +
+				"              fix a quantity include unit_multiplier (+component). An override with\n" +
+				"              neither gcp_service nor strategy is dropped by the directive layer.\n" +
+				"   veto     → leave unchanged (document why in reason)\n" +
+				"   SKU ids must come from the row's gcp_region (shown per row in review_flags.md).\n\n" +
 				"RULES:\n" +
-				"  • DO NOT run any SQL or touch the database — apply_review_fixes.py handles all writes.\n" +
+				"  • DO NOT write to the database (no INSERT/UPDATE/DELETE) — the apply step handles all writes.\n" +
 				"  • DO NOT write mapping files or call any other scripts.\n" +
 				"  • DO NOT use search_web or any web browsing tool — review_flags.md has all context you need.\n" +
 				"  • ONLY emit decisions for aws_li_keys that appear in review_flags.md. Do not invent a\n" +
@@ -422,23 +513,10 @@ func phaseSpecs(inputExt string) []phaseSpec {
 				"    same for a genuinely-priced row and an unpriced fallback.\n" +
 				"  • STOP after writing review_fixes.json. Nothing else.",
 			CheckName: "no_illegal_passthroughs",
-			// Only flag services with clear, direct GCP equivalents as illegal passthroughs.
-			// Excluded (legitimately passthrough): CloudWatch (pricing model incompatible),
-			// Lambda (memory_size_mb missing from CUR), Data Transfer (multi-directional),
-			// NAT Gateway (multi-component, maps to Cloud NAT passthrough).
-			CheckSQL: "SELECT count(*) FROM aws_li_catalog c " +
-				"JOIN aws_li_to_gcp_li m USING(aws_li_key) " +
-				"WHERE m.strategy = 'passthrough' " +
-				"AND (c.product ILIKE '%Elastic Compute Cloud%' " +
-				"OR c.product ILIKE '%Elastic Block Store%' " +
-				"OR c.product ILIKE '%Relational Database%' " +
-				"OR c.product ILIKE '%Aurora%' " +
-				"OR c.product ILIKE '%ElastiCache%' " +
-				"OR c.product ILIKE '%Simple Storage%' " +
-				"OR c.product ILIKE '%Load Balanc%') " +
-				"AND c.product NOT ILIKE '%NatGateway%' " +
-				"AND c.product NOT ILIKE '%Nat:%' " +
-				"AND COALESCE(m.projection_note, '') NOT ILIKE '%forced via assumption%'",
+			// Gate decides by passthrough_reason validity (see illegalPassthroughWhere):
+			// intentional reasons are exempt; defect / unclassified / NULL / unknown flag.
+			CheckSQL:     illegalPassthroughCountSQL(),
+			CheckKeysSQL: illegalPassthroughKeysSQL(),
 			// Deterministic repair before any LLM retry: re-run the assumption
 			// passthrough enforcer so an operator-forced passthrough row (e.g.
 			// Inferentia under inferentia_chip_to_tpu=0) is stamped with its
@@ -1489,6 +1567,97 @@ def _build_mapping_coverage_retry_prompt(v):
     )
 
 
+RETRY_ROW_CAP = 50
+
+
+def _gate_rows(ph, cap=RETRY_ROW_CAP):
+    """
+    Rows behind a gate. Runs ph["check_keys_sql"] (first column = aws_li_key) and
+    returns (columns, first cap rows, total) or None when the gate declares no
+    key listing / the query fails. Reusable by any gate that sets CheckKeysSQL.
+    """
+    ksql = ph.get("check_keys_sql")
+    if not ksql:
+        return None
+    try:
+        import duckdb as _ddb
+        _c = _ddb.connect(DB, read_only=True)
+        try:
+            _cur = _c.execute(ksql)
+            _cols = [d[0] for d in _cur.description]
+            _all = _cur.fetchall()
+        finally:
+            _c.close()
+        return _cols, _all[:cap], len(_all)
+    except Exception as _e:
+        log("gate key listing failed (" + str(_e) + ")")
+        return None
+
+
+def _format_gate_rows(info):
+    _cols, _rows, _total = info
+    _lines = []
+    for _r in _rows:
+        _lines.append("- " + str(_r[0]) + " | " + " | ".join(
+            str(c) + "=" + str(x) for c, x in zip(_cols[1:], _r[1:])))
+    if _total > len(_rows):
+        _lines.append("... and " + str(_total - len(_rows)) + " more violating row(s) not shown (list capped at "
+                      + str(len(_rows)) + ").")
+    return "\n".join(_lines)
+
+
+def _generic_retry_prompt(ph, v):
+    """Fallback retry prompt; appends the exact violating rows when the gate can list them."""
+    _txt = (ph.get("prompt", "") + " IMPORTANT: a deterministic validation gate ('"
+            + ph.get("check_name","") + "') still reports " + str(v)
+            + " violation(s). Fix exactly those rows in " + DB + "."
+            + " DO NOT DELETE, DROP, OR OVERWRITE any existing data or tables."
+            + " Only address the missing/violating rows; do not stop until the gate passes.")
+    _info = _gate_rows(ph)
+    if _info:
+        _txt += "\n\n## Violating rows (aws_li_key | context)\n" + _format_gate_rows(_info)
+    return _txt
+
+
+def _build_review_retry_prompt(ph, v):
+    """
+    Phase 3 no_illegal_passthroughs retry. Lists the exact violating rows (with
+    aws and gcp region) and states the same protocol as the Phase 3 prompt and
+    phases/03-review.md: read-only inspection allowed, ALL changes only via
+    review_fixes.json, SKUs only from the row's gcp_region.
+    """
+    _info = _gate_rows(ph)
+    if not _info:
+        raise ValueError("no violating rows listed")
+    return (
+        "You are the Phase 3 review retry agent. The no_illegal_passthroughs gate still reports "
+        + str(v) + " passthrough row(s) whose passthrough_reason is not a declared intentional reason"
+        " (reason is a defect value, unclassified, empty or unknown). Your ONLY job is to decide the"
+        " rows listed below.\n\n"
+        "Your job's absolute directory is " + JOB_DIR + " - this job's files live ONLY there.\n\n"
+        "## Violating rows (aws_li_key | product | aws_region | gcp_region | strategy | passthrough_reason | aws_cost)\n\n"
+        + _format_gate_rows(_info) + "\n\n"
+        "## Protocol (same as the Phase 3 review - do not deviate)\n\n"
+        "  * Details for each row (usage_type, projection_note, candidate) are in " + JOB_DIR + "/review_flags.md.\n"
+        "  * Read-only inspection is allowed (read review_flags.md; a read-only SELECT for one of the keys above).\n"
+        "    NEVER modify the database (no INSERT/UPDATE/DELETE) and never run broad scans.\n"
+        "    Open the DB ONLY with duckdb.connect(path, read_only=True) (or the duckdb CLI with -readonly);\n"
+        "    a read-write open can lock the DB for the post-LLM scripts.\n"
+        "  * Make changes ONLY by writing " + JOB_DIR + "/review_fixes.json: a JSON array, one object per row above:\n"
+        "      {\"aws_li_key\": \"...\", \"decision\": \"confirm|override|veto\", \"gcp_service\": \"...\",\n"
+        "       \"strategy\": \"map\", \"gcp_sku_id\": \"...\", \"gcp_sku_name\": \"...\",\n"
+        "       \"unit_multiplier\": 1.0, \"component\": \"...\", \"reason\": \"...\"}\n"
+        "    An override that re-maps a row MUST include gcp_service (plus gcp_sku_id and gcp_sku_name); an\n"
+        "    override that only changes strategy MUST include strategy. Overrides with neither are dropped.\n"
+        "  * Pick SKUs ONLY from the row's own gcp_region (column above). Use scripts/find-sku.sh with that\n"
+        "    region. Never use a SKU priced in another region; if none exists there, veto and say so.\n"
+        "  * Do not invent SKU ids, do not use web search, and decide ONLY keys listed above (others are\n"
+        "    rejected by apply_review_fixes.py).\n"
+        "  * If a row is genuinely a permanent passthrough, veto with a concrete reason.\n"
+        "  * STOP after writing review_fixes.json."
+    )
+
+
 def _build_targeted_retry_prompt(ph, v):
     """
     Build a minimal focused retry prompt for gate failures.
@@ -1498,22 +1667,20 @@ def _build_targeted_retry_prompt(ph, v):
     aws_li_keys and send only those — see _build_mapping_coverage_retry_prompt.
     Falls back to the original full-prompt approach for other phases.
     """
+    if ph.get("check_name") == "no_illegal_passthroughs":
+        try:
+            return _build_review_retry_prompt(ph, v)
+        except Exception as _e:
+            log("review targeted retry build failed (" + str(_e) + ") - falling back to generic prompt")
+            return _generic_retry_prompt(ph, v)
     if ph.get("check_name") == "mapping_coverage":
         try:
             return _build_mapping_coverage_retry_prompt(v)
         except Exception as _e:
             log("mapping_coverage targeted retry build failed (%%s) — falling back to full prompt" %% str(_e))
-            return (ph.get("prompt", "") + " IMPORTANT: a deterministic validation gate ('"
-                    + ph.get("check_name","") + "') still reports " + str(v)
-                    + " violation(s). Find and fix exactly those rows in " + DB + "."
-                    + " DO NOT DELETE, DROP, OR OVERWRITE any existing data or tables."
-                    + " Only address the missing/violating rows; do not stop until the gate passes.")
+            return _generic_retry_prompt(ph, v)
     if ph.get("check_name") != "over_and_under_projection":
-        return (ph.get("prompt", "") + " IMPORTANT: a deterministic validation gate ('"
-                + ph.get("check_name","") + "') still reports " + str(v)
-                + " violation(s). Find and fix exactly those rows in " + DB + "."
-                + " DO NOT DELETE, DROP, OR OVERWRITE any existing data or tables."
-                + " Only address the missing/violating rows; do not stop until the gate passes.")
+        return _generic_retry_prompt(ph, v)
     try:
         import duckdb as _ddb
         _conn = _ddb.connect(DB, read_only=True)
@@ -1604,11 +1771,7 @@ def _build_targeted_retry_prompt(ph, v):
         )
     except Exception as _e:
         log("targeted retry build failed (%%s) — falling back to full prompt" %% str(_e))
-        return (ph.get("prompt", "") + " IMPORTANT: a deterministic validation gate ('"
-                + ph.get("check_name","") + "') still reports " + str(v)
-                + " violation(s). Find and fix exactly those rows in " + DB + "."
-                + " DO NOT DELETE, DROP, OR OVERWRITE any existing data or tables."
-                + " Only address the missing/violating rows; do not stop until the gate passes.")
+        return _generic_retry_prompt(ph, v)
 
 
 def _record_script_failure(fallback_msg):

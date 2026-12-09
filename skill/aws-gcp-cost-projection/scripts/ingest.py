@@ -676,6 +676,51 @@ DESCRIPTIVE_REGION_MAP = {
 }
 
 
+# Tolerant region-name resolution. PDF/XLSX bills print
+# "EU (Paris)" / "AP (Tokyo)" style names that the exact-match tables above miss,
+# which silently became "global" and then lost all regional rates.
+_REGION_PREFIX_ALIASES = [
+    (re.compile(r'^(?:eu|europe)\s*\('), 'europe ('),
+    (re.compile(r'^(?:ap|apac|asia[ -]pacific)\s*\('), 'asia pacific ('),
+    (re.compile(r'^(?:me|middle east)\s*\('), 'middle east ('),
+    (re.compile(r'^(?:sa|south america)\s*\('), 'south america ('),
+    (re.compile(r'^(?:af|africa)\s*\('), 'africa ('),
+    (re.compile(r'^(?:ca|canada)\s*\('), 'canada ('),
+]
+_REGION_CITY_RE = re.compile(r'\(([^)]*)\)')
+
+
+def resolve_region_name(raw, region_map, descriptive_map):
+    """Resolve an AWS region code or display name to a GCP region.
+
+    Order: exact code -> exact display name -> prefix-normalised display name
+    (EU/AP/ME/SA/AF/CA) -> unique city match inside the parentheses. Returns
+    "global" only when nothing matches (caller may log that)."""
+    name = (raw or "").strip().lower()
+    if not name:
+        return "global"
+    hit = region_map.get(name) or descriptive_map.get(name)
+    if hit:
+        return hit
+    norm = name
+    for rx, repl in _REGION_PREFIX_ALIASES:
+        if rx.match(norm):
+            norm = rx.sub(repl, norm, count=1)
+            break
+    hit = descriptive_map.get(norm)
+    if hit:
+        return hit
+    m = _REGION_CITY_RE.search(norm)
+    if m:
+        city = m.group(1).strip()
+        cands = {v for k, v in descriptive_map.items()
+                 if k != "global" and _REGION_CITY_RE.search(k)
+                 and _REGION_CITY_RE.search(k).group(1).strip() == city}
+        if len(cands) == 1:
+            return next(iter(cands))
+    return "global"
+
+
 _IDENT_RE = re.compile(r'^[A-Za-z0-9 _/:.\-]+$')
 
 
@@ -2908,9 +2953,13 @@ def main():
         prod = row[5]
 
         aws_r_clean = aws_r.strip().lower() if aws_r else ""
-        gcp_r = REGION_MAP.get(aws_r_clean) or DESCRIPTIVE_REGION_MAP.get(aws_r_clean, "global")
+        gcp_r = resolve_region_name(aws_r_clean, REGION_MAP, DESCRIPTIVE_REGION_MAP)
         if gcp_r == "global":
             gcp_r = decode_region_prefix(ut or prod, gcp_r)
+            # Internal log only (job log), never the report.
+            if gcp_r == "global" and aws_r_clean not in ("", "global"):
+                log.warning("region fallback to 'global': unrecognised aws_region %r (key=%s)",
+                            aws_r, key)
 
         # Phase 2: Preserve region fidelity at ingest (from_region & to_region)
         # Priority:

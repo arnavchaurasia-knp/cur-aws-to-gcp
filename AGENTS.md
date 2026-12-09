@@ -11,6 +11,21 @@ See `docs/WORKORDER_region_fidelity_and_parts_dispatch.md` for the open work thi
 
 ---
 
+## Passthrough-reason pipeline is ISOLATED — do NOT add a parallel one (READ before touching passthrough_reason)
+
+We already own a complete, isolated pipeline that guarantees every passthrough/needs_reprice row carries a valid `passthrough_reason` (closed enum, `kind ∈ {intentional, defect}`). It has four layers and ONE source of truth. Before adding any new reason-stamping mechanism (a decorator, a choke-point, a per-mapper sweep), check whether it duplicates one of these — it almost certainly does:
+
+1. **Enum / API — `scripts/passthrough_reasons.py` + `data/passthrough_reasons.json`.** The single source of truth for valid reasons, `INTENTIONAL_REASONS`, `DEFECT_REASONS`, `UNCLASSIFIED`, `is_valid`, `is_intentional`, `sql_in_list`. The Go gate's intentional list (`internal/jobs/orchestrate.go: intentionalPassthroughReasons`) MUST equal the `kind="intentional"` entries here (locked by `TestIntentionalPassthroughReasonsMatchJSON`). Edit the JSON first, then the Go list.
+2. **Stamping at mapping time — `scripts/apply_static_mappings.py`.** The standardized row-builder fills a reason when a mapper omits one, and ~100+ explicit per-mapper sites set the precise reason (`no_rate_in_region`, `unresolved_sku`, `no_gcp_equivalent`, `service_policy_review`, `unit_model_mismatch`). A mapper that emits a passthrough declares its own reason here — this is where new reason logic belongs, NOT in a wrapper. (Note: the row-builder's missing-reason inference currently reads `projection_note` text; prefer deciding from structured fields — SKU name present + real region + SKU exists in catalog — to stay consistent with the projection_note-isolation rule below.)
+3. **Operator-forced passthroughs — `scripts/passthrough_enforcer.py`.** Stamps `operator_assumption` + the `[passthrough: forced via assumption <key>]` note on rows governed by an enabled assumption key. Run deterministically; the gate exempts these.
+4. **Validation + provenance at merge — `scripts/merge_mappings.py`.** Validates every reason against the enum (invalid → `unclassified`), stores NULL on mapped/ignored rows, downgrades catalog-invalid mapped rows to passthrough with a defect reason, and strips any reason an LLM-authored row tries to self-declare (an LLM passthrough may never declare intent).
+
+Downstream, the gate `no_illegal_passthroughs` decides by reason validity (intentional exempt; defect/unclassified/NULL/unknown flag), and `scripts/auto_review.py: gate_predicate_sql()` mirrors the Go gate so the reviewer is shown exactly the rows the gate counts (parity: `tests/test_auto_review_gate_parity.py`).
+
+**Rule:** do not introduce a second mechanism that stamps or re-infers `passthrough_reason` over mapper output. It will be redundant (idempotent stampers no-op because reasons are already set) and can *degrade* precision (an eager `unclassified` default pre-empts a more specific `no_rate_in_region`). Improve reasons at their source (layer 2) or in validation (layer 4), not in a new wrapper. Reasons are structured state; the customer-facing `projection_note` is output-only and must never be read to make a decision.
+
+---
+
 Here's the audit result — 7 logic inconsistencies found in the Layer 1–4 code, ordered by severity, with the exact fix for each. Hand this to the implementation model as-is.
 
 Plan: Fix logic inconsistencies in Layer 1–4 global logic

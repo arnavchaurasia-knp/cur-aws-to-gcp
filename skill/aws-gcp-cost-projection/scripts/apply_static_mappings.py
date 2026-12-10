@@ -1675,6 +1675,7 @@ _GPU_VRAM_GB_FALLBACK = _gcp_cfg.get("gpu_vram_gb_fallback", {
 _GPU_CLASS_RANK = _gcp_cfg.get("gpu_class_rank", {
     "P4": 0, "T4": 1, "P100": 2, "V100": 3, "L4": 3, "A100": 4, "H100": 5,
 })
+_GPU_COUNT_PER_INSTANCE = _gcp_cfg.get("gpu_count_per_instance", {})
 
 _GPU_MODELS_CACHE = None
 
@@ -2745,7 +2746,12 @@ def map_flat_hourly(rows):
         is_webacl = bool(re.search(r"WebACLV2|WebACL-Hour|Web ACL", waf_blob, re.IGNORECASE))
         is_waf_rule = bool(re.search(r"\bRuleV2\b|Rule-Hour|WAF Rule", waf_blob, re.IGNORECASE)) and "waf" in waf_blob.lower()
         if is_webacl or is_waf_rule:
-            already_in_months = bool(re.search(r"\bMonth\b", waf_blob, re.IGNORECASE))
+            # Flat-CSV/PDF bills ("prorated hourly", WebACLV2/RuleV2 without -Hour)
+            # already report total_usage in months; raw CUR *-Hour tokens are in hours.
+            # Verified: cloud.google.com/armor/pricing ($5/policy-mo, $1/rule-mo).
+            already_in_months = bool(re.search(r"\bMonth\b|prorated hourly", waf_blob, re.IGNORECASE)) or (
+                ("webaclv2" in waf_blob.lower() or "rulev2" in waf_blob.lower()) and "-hour" not in waf_blob.lower()
+            )
             desc = "Networking Cloud Armor Policy" if is_webacl else "Networking Cloud Armor Rule"
             mult = 1.0 if already_in_months else (1.0 / 730.0)
             gcp_region = r.get("gcp_region") or "global"
@@ -2760,8 +2766,8 @@ def map_flat_hourly(rows):
                 "unit_multiplier":  mult,
                 "gcp_region":       gcp_region,
                 "projection_note":  (f"AWS WAF {'WebACL' if is_webacl else 'Rule'} fixed fee → {desc} "
-                                     f"(real GCP rate is flat $/month; total_usage detected as "
-                                     f"{'already month-denominated' if already_in_months else 'raw hours, converted via /730'})"),
+                                     f"(flat $/month per cloud.google.com/armor/pricing; total_usage detected as "
+                                     f"{'month-denominated' if already_in_months else 'raw hours, converted via /730'})"),
                 "mapping_confidence": 0.80,
             })
             continue
@@ -7256,6 +7262,25 @@ _REDSHIFT_SLOT_ESTIMATED = set(_REDSHIFT_SLOT_MAP.keys())
 # rate in every region, not just one). "Active Storage" was also wrong — the
 # real storage SKU is "Active Logical Storage".
 GCP_BIGQUERY_RESERVATION = "BigQuery Reservation API"
+
+# Redshift COMPUTE (provisioned node-hours + Serverless RPU) has NO deterministic GCP
+# equivalent. Neither AWS nor Google publishes a node/RPU -> BigQuery-slot ratio (both
+# vendors' pricing docs checked directly, 2026-12). A prior assumed ratio
+# (unit_multiplier=1500 / "1 RPU ~= 128 slots") produced a confirmed +1761%
+# overprojection and, stacked with a Concurrency-Scaling seconds/hours bug, a
+# $75.5M/mo phantom charge. Compute therefore passes through at AWS cost. The note below
+# also records what IS verified and deterministically mapped elsewhere in this function.
+_REDSHIFT_COMPUTE_PASSTHROUGH_NOTE = (
+    "Redshift compute (provisioned node-hour / Serverless RPU) -> passthrough at AWS cost. "
+    "VERIFIED: no official AWS or Google node/RPU-to-BigQuery-slot equivalence exists (both "
+    "vendors' pricing pages checked directly, 2026-12); an assumed ratio previously caused a "
+    "+1761% / $75.5M-per-month phantom charge, so compute is carried as honest passthrough. "
+    "Candidate sizing models: BigQuery Editions committed slots (Editions autoscaling or on-demand analysis) "
+    "vs on-demand query pricing ($/TiB). Utilization not in CUR. "
+    "VERIFIED deterministic Redshift mappings handled elsewhere: RMS managed storage -> BigQuery "
+    "Active Logical Storage; Spectrum (per-TB scanned) -> BigQuery on-demand analysis; "
+    "Concurrency Scaling free tier -> $0. Source: cloud.google.com/bigquery/pricing"
+)
 _BQ_SLOT_SKU      = "BigQuery Standard Edition for"
 _BQ_STORAGE_SKU   = "Active Logical Storage"
 
@@ -7413,115 +7438,8 @@ def map_redshift(rows):
             out.append(entry)
             continue
 
-        # Serverless RPU hours -> BigQuery Enterprise slot-hours via redshift_slot_assumptions.json
+        # Serverless RPU hours -> passthrough (no deterministic RPU->slot equivalence)
         if "serverless" in blob or re.search(r"\brpu\b", ut):
-            _rs_assump = _cfg("redshift_slot_assumptions") or {}
-            _bq_svc = _rs_assump.get("gcp_service", GCP_BIGQUERY_RESERVATION)
-            _bq_prefix = _rs_assump.get("sku_name_prefix", "BigQuery Enterprise Edition for")
-            _rpu_vcpu = float(_rs_assump.get("rpu_vcpu", 0.0))
-            _rpu_ratio = float(_rs_assump.get("rpu_to_slot_ratio", 0.0))
-            _conf = float(_rs_assump.get("confidence", 0.4))
-            _slots = _rpu_vcpu * _rpu_ratio
-            _sku = resolve_sku(_bq_svc, _bq_prefix, gcp_region) if _slots > 0 else None
-            if _sku and _slots > 0:
-                entry = {
-                    "aws_li_key":         r["aws_li_key"],
-                    "gcp_service":        _bq_svc,
-                    "gcp_sku_id":         _sku,
-                    "gcp_sku_name":       _bq_prefix,
-                    "component":          "compute",
-                    "strategy":           "map",
-                    "unit_multiplier":    _slots,
-                    "gcp_region":         gcp_region,
-                    "gcp_sku_unit":       _sku.unit,
-                    "is_assumption":      bool(_rs_assump.get("is_assumption", True)),
-                    "projection_note":    (
-                        f"[ASSUMPTION: 1 RPU ≈ {_rpu_vcpu:g} vCPU × {_rpu_ratio:g} slot/vCPU = {_slots:g} BigQuery Enterprise slots] "
-                        "Redshift Serverless RPU-hour mapped via data/redshift_slot_assumptions.json "
-                        "(no official AWS/Google RPU-to-slot coefficient exists; treat as directional assumption). "
-                        "Source: cloud.google.com/bigquery/pricing"
-                    ),
-                    "mapping_confidence": _conf,
-                }
-            else:
-                entry = {
-                    "aws_li_key":         r["aws_li_key"],
-                    "gcp_service":        _bq_svc,
-                    "gcp_sku_id":         None,
-                    "gcp_sku_name":       None,
-                    "component":          "compute",
-                    "strategy":           "passthrough",
-                    "passthrough_reason": "no_deterministic_compute_equivalent",
-                    "unit_multiplier":    1.0,
-                    "gcp_region":         gcp_region,
-                    "projection_note":    (
-                        "Redshift Serverless RPU-hour — no deterministic compute equivalent or reachable SKU in region; "
-                        "passthrough at AWS cost. Source: cloud.google.com/bigquery/pricing"
-                    ),
-                    "mapping_confidence": _conf,
-                }
-            out.append(entry)
-            continue
-
-        # Node-hour rows: match instance type in usage_type or operation via redshift_slot_assumptions.json
-        _rs_assump = _cfg("redshift_slot_assumptions") or {}
-        _node_vcpu_map = _rs_assump.get("node_vcpu", {})
-        _vcpu_ratio = float(_rs_assump.get("vcpu_to_slot_ratio", 1.0))
-        _bq_svc = _rs_assump.get("gcp_service", GCP_BIGQUERY_RESERVATION)
-        _bq_prefix = _rs_assump.get("sku_name_prefix", "BigQuery Enterprise Edition for")
-        _conf = float(_rs_assump.get("confidence", 0.4))
-
-        matched_family = None
-        node_vcpus = None
-        for family, vcpu_cnt in _node_vcpu_map.items():
-            if family in ut or family in op:
-                matched_family = family
-                node_vcpus = float(vcpu_cnt)
-                break
-
-        if matched_family and node_vcpus and node_vcpus > 0:
-            slots = node_vcpus * _vcpu_ratio
-            _sku = resolve_sku(_bq_svc, _bq_prefix, gcp_region)
-            if _sku:
-                entry = {
-                    "aws_li_key":         r["aws_li_key"],
-                    "gcp_service":        _bq_svc,
-                    "gcp_sku_id":         _sku,
-                    "gcp_sku_name":       _bq_prefix,
-                    "component":          "compute",
-                    "strategy":           "map",
-                    "unit_multiplier":    slots,
-                    "gcp_region":         gcp_region,
-                    "gcp_sku_unit":       _sku.unit,
-                    "is_assumption":      bool(_rs_assump.get("is_assumption", True)),
-                    "projection_note":    (
-                        f"[ASSUMPTION: {matched_family} ({node_vcpus:g} vCPU) × {_vcpu_ratio:g} slot/vCPU = {slots:g} BigQuery Enterprise slots] "
-                        "Redshift provisioned node-hour mapped via data/redshift_slot_assumptions.json "
-                        "(no official AWS/Google node-to-slot coefficient exists; treat as directional assumption). "
-                        "Source: cloud.google.com/bigquery/pricing"
-                    ),
-                    "mapping_confidence": _conf,
-                }
-            else:
-                entry = {
-                    "aws_li_key":         r["aws_li_key"],
-                    "gcp_service":        _bq_svc,
-                    "gcp_sku_id":         None,
-                    "gcp_sku_name":       None,
-                    "component":          "compute",
-                    "strategy":           "passthrough",
-                    "passthrough_reason": "no_deterministic_compute_equivalent",
-                    "unit_multiplier":    1.0,
-                    "gcp_region":         gcp_region,
-                    "projection_note":    (
-                        f"Redshift {matched_family} node-hour — no reachable BigQuery Enterprise slot SKU in {gcp_region}; "
-                        "passthrough at AWS cost. Source: cloud.google.com/bigquery/pricing"
-                    ),
-                    "mapping_confidence": _conf,
-                }
-            out.append(entry)
-        else:
-            # Unrecognized Redshift row -> passthrough with declared reason
             out.append({
                 "aws_li_key":         r["aws_li_key"],
                 "gcp_service":        "BigQuery",
@@ -7532,9 +7450,29 @@ def map_redshift(rows):
                 "passthrough_reason": "no_deterministic_compute_equivalent",
                 "unit_multiplier":    1.0,
                 "gcp_region":         gcp_region,
-                "projection_note":    f"Redshift row unrecognized (usage_type={r.get('usage_type')!r}) — passthrough at cost parity",
-                "mapping_confidence": 0.40,
+                "projection_note":    _REDSHIFT_COMPUTE_PASSTHROUGH_NOTE
+                                      + " GCP equivalent would be BigQuery Editions autoscaling or on-demand analysis.",
+                "mapping_confidence": 0.50,
             })
+            continue
+
+        # Node-hour rows (provisioned RA3/DC2/etc.) and any unrecognized Redshift row ->
+        # passthrough. No deterministic node->slot equivalence exists (see
+        # _REDSHIFT_COMPUTE_PASSTHROUGH_NOTE); mapping via an assumed ratio previously
+        # caused a +1761% / $75.5M-per-month phantom charge.
+        out.append({
+            "aws_li_key":         r["aws_li_key"],
+            "gcp_service":        GCP_BIGQUERY_RESERVATION,
+            "gcp_sku_id":         None,
+            "gcp_sku_name":       None,
+            "component":          "compute",
+            "strategy":           "passthrough",
+            "passthrough_reason": "no_deterministic_compute_equivalent",
+            "unit_multiplier":    1.0,
+            "gcp_region":         gcp_region,
+            "projection_note":    _REDSHIFT_COMPUTE_PASSTHROUGH_NOTE,
+            "mapping_confidence": 0.40,
+        })
     return out
 
 
@@ -10076,8 +10014,14 @@ def map_compute_windows(rows: list[dict]) -> list[dict]:
 
         # Extract instance type from operation ("On Demand Windows t2.xlarge Instance Hour")
         m = _WIN_ITYPE_RE.search(op) or _WIN_ITYPE_RE.search(ut)
-        itype = m.group(1).lower() if m else None
+        itype = (r.get("instance_type") or (m.group(1) if m else "") or "").lower().strip() or None
         specs = _WIN_EC2_SPECS.get(itype) if itype else None
+        if specs is None and itype and itype in _EC2_TYPES:
+            _ec2_e = _EC2_TYPES[itype]
+            if _ec2_e.get("vcpus") and _ec2_e.get("memory_gb"):
+                specs = (_ec2_e["vcpus"], _ec2_e["memory_gb"])
+        if specs is None and r.get("instance_vcpus") and r.get("instance_ram_gb"):
+            specs = (r["instance_vcpus"], r["instance_ram_gb"])
 
         if specs is None:
             out.append({
@@ -10164,15 +10108,16 @@ def map_compute_windows(rows: list[dict]) -> list[dict]:
         sql_suffix = f" + SQL Server {sql_desc.split()[2]} license" if sql_sku else ""
         note_base = (f"Windows EC2 {itype} ({vcpu} vCPU, {ram_gib} GiB) → "
                      f"{family_label} core+RAM + Windows Server Standard license "
-                     f"($0.046/VM-h flat){sql_suffix}{cost_tier_note}")
+                     f"($0.046/vCPU-h × {vcpu} vCPU; cloud.google.com/compute/all-pricing){sql_suffix}{cost_tier_note}")
 
+        sql_mult = float(vcpu) if vcpu > 4 else 1.0
         components = [
             ("core",        cpu_sku,           float(vcpu),    cpu_desc),
             ("ram",         ram_sku,           float(ram_gib), ram_desc),
-            ("license",     _WIN_LICENSE_SKU,  1.0,            "Windows Server 2019 Standard Edition license"),
+            ("license",     _WIN_LICENSE_SKU,  float(vcpu),    "Windows Server 2019 Standard Edition license"),
         ]
         if sql_sku:
-            components.append(("sql_license", sql_sku, 1.0, sql_desc))
+            components.append(("sql_license", sql_sku, sql_mult, sql_desc))
 
         for comp, sku, mult, desc in components:
             strategy = "map" if sku else "passthrough"
@@ -10299,7 +10244,7 @@ def _aws_gpu_spec(instance_type):
     m = _ACCEL_RE.match(accel)
     if not m:
         return None
-    count = int(m.group(1))
+    count = int(_GPU_COUNT_PER_INSTANCE.get(instance_type.lower(), m.group(1)))
     model = m.group(2).upper()
     vram = int(m.group(3)) if m.group(3) else None
     return model, vram, count
@@ -10488,6 +10433,21 @@ def _license_entries(r, aws_key, gcp_region, vcpus, ram):
             "projection_note": f"Deterministic OS-license mapping: {desc}" + _no_rate_suffix(sku, gcp_region),
             "mapping_confidence": 0.85, "is_workload": True, "break_down": True,
             **({"gcp_sku_id": sku, "gcp_sku_unit": sku.unit} if sku else {}),
+        }]
+
+    if "windows" in combined_os_blob:
+        return [{
+            "aws_li_key": aws_key, "gcp_service": "Compute Engine",
+            "gcp_sku_id": _WIN_LICENSE_SKU,
+            "gcp_sku_name": "Windows Server 2019 Standard Edition license",
+            "component": "license",
+            "strategy": "map", "unit_multiplier": float(vcpus or 1), "gcp_region": gcp_region,
+            "gcp_sku_unit": "h",
+            "projection_note": (
+                f"Deterministic Windows Server license: $0.046/vCPU-h × {vcpus} vCPU "
+                "(cloud.google.com/compute/all-pricing)" + _WIN_BYOL_NOTE
+            ),
+            "mapping_confidence": 0.90, "is_workload": True, "break_down": True,
         }]
 
     return []
@@ -10907,6 +10867,8 @@ def map_gpu_row(r, parsed):
         if not profile:
             return None
         gcp_family, gpu_desc, gpu_count = profile
+        if itype.lower() in _GPU_COUNT_PER_INSTANCE:
+            gpu_count = float(_GPU_COUNT_PER_INSTANCE[itype.lower()])
         gpu_display_desc = gpu_desc
         core_desc = f"{gcp_family} Instance Core"
         ram_desc = f"{gcp_family} Instance Ram"

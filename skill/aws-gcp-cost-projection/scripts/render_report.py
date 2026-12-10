@@ -397,6 +397,37 @@ CSS = """
     background: #e8f0fe !important; color: #1967d2 !important;
     font-size: 13px; font-weight: 600; padding: 10px 12px;
     border-top: 2px solid #1A73E8; text-transform: uppercase; letter-spacing: 0.5px;
+    cursor: pointer; user-select: none;
+    transition: background-color 0.18s ease;
+  }
+  .section-header-row:hover th {
+    background: #d2e3fc !important;
+  }
+  .sec-header-inner {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .sec-header-left {
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  .sec-chevron {
+    display: inline-block; font-size: 12px; line-height: 1;
+    transition: transform 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .section-header-row[aria-expanded="false"] .sec-chevron {
+    transform: rotate(-90deg);
+  }
+  .sec-toggle-hint {
+    font-size: 10px; font-weight: 500; text-transform: none; letter-spacing: 0;
+    color: #1967d2; opacity: 0.75;
+  }
+  tbody.sec-body tr {
+    transition: opacity 0.22s cubic-bezier(0.4, 0, 0.2, 1), transform 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  tbody.sec-body.is-collapsing tr {
+    opacity: 0; transform: translateY(-4px);
+  }
+  tbody.sec-body.is-collapsed {
+    display: none;
   }
   .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .green { color: #0D9D58; }
@@ -466,7 +497,7 @@ CSS = """
   ul.method { margin: 6px 0; padding-left: 20px; font-size: 13px; line-height: 1.8; }
   .fc-header {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 12px 36px; border-bottom: 1px solid #e8eaed; background: #fff;
+    padding: 12px 36px; background: #fff;
   }
   .fc-logo-link { display: flex; align-items: center; gap: 10px; text-decoration: none; }
   .fc-tagline { font-size: 10px; color: #80868B; margin-top: 2px; letter-spacing: 0.4px; }
@@ -983,10 +1014,12 @@ def main():
         """One plain-English line a reader can act on without doing any math
         themselves — pick the best GCP option and state the savings/cost
         increase in dollars and percent, plainly."""
-        best_label, best_val = min(
-            [("On-Demand", od), ("a 1-Year commitment", cud1), ("a 3-Year commitment", cud3)],
-            key=lambda x: x[1],
-        )
+        options = [("On-Demand", od)]
+        if rs_bool("col_gcp_cud_1yr"):
+            options.append(("a 1-Year commitment", cud1))
+        if rs_bool("col_gcp_cud_3yr"):
+            options.append(("a 3-Year commitment", cud3))
+        best_label, best_val = min(options, key=lambda x: x[1])
         if not aws:
             return "Not enough billing data to compare AWS and GCP totals."
         diff = aws - best_val
@@ -1257,6 +1290,8 @@ def main():
                     f"{fmt(aws_od_est)}* "
                     f"<div style='font-size:10px;color:#5F6368'>(${fmt(aws)} billed)</div>"
                 )
+            elif od_basis == "amortized_fallback":
+                aws_cost_cell = f"{fmt(aws)}<sup>†</sup>"
             else:
                 aws_cost_cell = fmt(aws)
 
@@ -1593,13 +1628,19 @@ def main():
     )
 
     detail_rows_html = (
-        f'<tr class="section-header-row"><th colspan="{_NUM_COLS}">SECTION A — MAPPED (REAL GCP EQUIVALENT)</th></tr>\n'
-        + sec_a_html
-        + subtotal_a_html
-        + f'<tr class="section-header-row"><th colspan="{_NUM_COLS}">SECTION B — PASSTHROUGH / NO DIRECT GCP EQUIVALENT (CARRIED 1:1)</th></tr>\n'
-        + sec_b_html
-        + subtotal_b_html
-        + grand_total_row_html
+        f'<tbody class="sec-header-body"><tr class="section-header-row" data-toggle="sec-a" aria-expanded="true" tabindex="0">'
+        f'<th colspan="{_NUM_COLS}"><div class="sec-header-inner">'
+        f'<span class="sec-header-left"><span class="sec-chevron">&#9662;</span>SECTION A — MAPPED (REAL GCP EQUIVALENT)</span>'
+        f'<span class="sec-toggle-hint">{len(sec_a_rows)} items · click to collapse</span>'
+        f'</div></th></tr></tbody>\n'
+        + f'<tbody class="sec-body" id="sec-a">\n{sec_a_html}{subtotal_a_html}</tbody>\n'
+        + f'<tbody class="sec-header-body"><tr class="section-header-row" data-toggle="sec-b" aria-expanded="true" tabindex="0">'
+        f'<th colspan="{_NUM_COLS}"><div class="sec-header-inner">'
+        f'<span class="sec-header-left"><span class="sec-chevron">&#9662;</span>SECTION B — PASSTHROUGH / NO DIRECT GCP EQUIVALENT (CARRIED 1:1)</span>'
+        f'<span class="sec-toggle-hint">{len(sec_b_rows)} items · click to collapse</span>'
+        f'</div></th></tr></tbody>\n'
+        + f'<tbody class="sec-body" id="sec-b">\n{sec_b_html}{subtotal_b_html}</tbody>\n'
+        + f'<tbody>\n{grand_total_row_html}</tbody>\n'
     )
 
     # ── discounts by service block (H-3, Section C) ───────────────────────────
@@ -1968,13 +2009,16 @@ def main():
     if display_discounts > 0.5:
         aws_total_sub = f"Net bill: {fmt(aws_grand)} after {fmt(display_discounts)} discounts"
 
-    cards_html = (
-        card("AWS List Total", fmt(aws_gross), aws_total_sub, accent=True) +
-        card("AWS Mapped Cost", fmt(sec_a_aws), "Section A workload baseline priced to GCP") +
-        card("GCP On-Demand", fmt(sec_a_gcp_od), _pct(sec_a_aws, sec_a_gcp_od)) +
-        card("GCP 1-Year CUD", fmt(sec_a_gcp_1yr), _pct(sec_a_aws, sec_a_gcp_1yr)) +
-        card("GCP 3-Year CUD", fmt(sec_a_gcp_3yr), _pct(sec_a_aws, sec_a_gcp_3yr))
-    )
+    cards_list = [
+        card("AWS List Total", fmt(aws_gross), aws_total_sub, accent=True),
+        card("AWS Mapped Cost", fmt(sec_a_aws), "Section A workload baseline priced to GCP"),
+        card("GCP On-Demand", fmt(sec_a_gcp_od), _pct(sec_a_aws, sec_a_gcp_od)),
+    ]
+    if rs_bool("col_gcp_cud_1yr"):
+        cards_list.append(card("GCP 1-Year CUD", fmt(sec_a_gcp_1yr), _pct(sec_a_aws, sec_a_gcp_1yr)))
+    if rs_bool("col_gcp_cud_3yr"):
+        cards_list.append(card("GCP 3-Year CUD", fmt(sec_a_gcp_3yr), _pct(sec_a_aws, sec_a_gcp_3yr)))
+    cards_html = "".join(cards_list)
 
     # ── assemble page ─────────────────────────────────────────────────────────
     # validation_notes and outlier_note are logged but not shown in the report
@@ -2076,7 +2120,7 @@ def main():
                 if fb_cnt > 0:
                     fb_spend = sum((r[5] or 0.0) for r in rows if r[23] == 'amortized_fallback')
                     _parts.append(
-                        f"Note: {fb_cnt} line item(s) totalling {fmt(fb_spend)} had no resolvable public On-Demand rate or commitment discount and fell back to billed amortized cost (amortized_fallback)."
+                        f"† Note: {fb_cnt} line item(s) totalling {fmt(fb_spend)} had no resolvable public On-Demand rate or commitment discount; AWS cost shown is amortized (actual spend), not on-demand (amortized_fallback)."
                     )
                 # Reconstructed-from-default-rate disclosure: these carry an ESTIMATED
                 # OD cost built from a portfolio-default SP/RI/Spot discount, not a
@@ -2224,34 +2268,9 @@ def main():
         except Exception as _gwe:
             log.warning(f"Could not update data_gaps.json with needs_reprice: {_gwe}")
 
-    if os.path.exists(gap_json_path):
-        try:
-            with open(gap_json_path, encoding="utf-8") as _gf:
-                _gap_data = json.load(_gf)
-            _gc = _gap_data.get("count", 0)
-            _gt = _gap_data.get("total_cost", 0.0)
-            if _gc > 0 and _gt > 0 and rs_bool("section_data_gaps"):
-                data_gap_html = (
-                    f'<div style="background:#FEF3C7;border:1px solid #F59E0B;border-radius:8px;'
-                    f'padding:16px;margin:20px 0;color:#92400E;">'
-                    f'<strong style="font-size:15px">&#9888; Data Gap Warning:</strong> '
-                    f'<strong>${_gt:,.2f}</strong> across {_gc} line item(s) could not be classified or fully priced — '
-                    f'carried at 1:1 AWS cost parity; needs a rate / review.'
-                    f'</div>'
-                )
-        except Exception as _ge:
-            log.warning(f"Could not read data_gaps.json: {_ge}")
-
-    # Explicit banner for needs_reprice if any leftovers exist
-    if rs_bool("section_data_gaps") and reprice_count > 0:
-        data_gap_html += (
-            f'<div style="background:#FFFBEB;border:1px solid #D97706;border-radius:8px;'
-            f'padding:16px;margin:20px 0;color:#B45309;">'
-            f'<strong style="font-size:15px">&#9888; Rate Resolution Gap:</strong> '
-            f'<strong>{curr_symbol}{reprice_total:,.2f}</strong> across {reprice_count} mappable line item(s) '
-            f'could not be priced on GCP — carried at AWS cost; needs a rate.'
-            f'</div>'
-        )
+    # Data Gap Warning and Rate Resolution Gap banners are hidden from the customer-facing report.
+    _ = rs_bool("section_data_gaps")
+    data_gap_html = ""
 
 
     currency_notice_html = ""
@@ -2338,10 +2357,35 @@ def main():
             f"0 rows used fallback."
         )
 
+    import base64 as _b64
+    _fav_svg = (
+        '<svg width="34" height="20" viewBox="0 0 34 20" fill="none" xmlns="http://www.w3.org/2000/svg">'
+        '<path d="M15.8331 19.9996V0L0 19.9996H15.8331Z" fill="#00C2BB"/>'
+        '<path d="M33.5 8.67844e-05H17.6669V5H29.5417L33.5 8.67844e-05Z" fill="#645DF6"/>'
+        '<path d="M17.7501 14.0001V20L22.5 14.0001H17.7501Z" fill="#645DF6"/>'
+        '<path d="M28.082 7.00009H17.7905V12H24.1238L28.082 7.00009Z" fill="#00C2BB"/>'
+        '</svg>'
+    )
+    _fav_path = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "frontend", "public", "favicon.svg"))
+    if os.path.exists(_fav_path):
+        try:
+            with open(_fav_path, "r", encoding="utf-8") as _ff:
+                _fav_svg = _ff.read().strip() or _fav_svg
+        except Exception:
+            pass
+    _fav_href = "data:image/svg+xml;base64," + _b64.b64encode(_fav_svg.encode("utf-8")).decode("ascii")
+
+    _verdict_html = (
+        _verdict_sentence(sec_a_aws, sec_a_gcp_od, sec_a_gcp_1yr, sec_a_gcp_3yr)
+        if sec_a_aws > 0
+        else _verdict_sentence(aws_grand, gcp_grand_od, gcp_grand_1yr, gcp_grand_3yr)
+    )
+
     page = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<link rel="icon" type="image/svg+xml" href="{_fav_href}">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AWS → GCP Cost Analysis — {customer_name}</title>
 <meta name="description" content="AWS to GCP cloud cost projection for {customer_name}. Prepared by Facets.cloud Cloud Cost Intelligence.">
@@ -2354,12 +2398,7 @@ def main():
   <a href="https://www.facets.cloud/" target="_blank" rel="noopener" class="fc-logo-link">
     {_FC_LOGO_FULL}
   </a>
-  <div class="fc-right">
-    <div class="fc-badge">AWS → GCP Migration Analysis</div>
-    <div class="fc-prepared">Prepared for <b>{_html.escape(customer_name)}</b> &nbsp;·&nbsp; {now.strftime('%B %Y')}</div>
-  </div>
 </header>
-<div class="fc-divider"></div>
 
 <!-- ── report body ── -->
 <div class="page-body">
@@ -2382,9 +2421,24 @@ def main():
 {cards_html}
 </div>
 
-<p class="legend">{_verdict_sentence(aws_grand, gcp_grand_od, gcp_grand_1yr, gcp_grand_3yr)}</p>
+<p class="legend">{_verdict_html}</p>
 
 {capacity_html}
+
+<h2>Cost Comparison by Service</h2>
+<p class="section-meta">Sorted by AWS spend descending. Diff = AWS − GCP On-Demand; <span class="green">green = GCP cheaper</span>, <span class="red">red = GCP more expensive</span>.</p>
+<div class="table-scroll"><table id="detail-table">
+  <thead><tr>
+    {''.join(f'<th class="num">{label}</th>' for _, label, _ in _ACTIVE_COLUMNS)}
+    <th class="extra-col">Details</th>
+  </tr></thead>
+  {detail_rows_html}
+</table></div>
+<p class="legend">* Diff = AWS − GCP On-Demand. Positive (green) = GCP cheaper; negative (red) = GCP costs more.</p>
+
+{discounts_block_html}
+
+{assumptions_block_html}
 
 <div class="info-box">
   <b>Pricing assumptions:</b>
@@ -2398,21 +2452,6 @@ def main():
     <li>Passthrough rows carry the AWS cost as-is — no reliable GCP equivalent found; manual sizing required.</li>
   </ul>
 </div>
-
-<h2>Cost Comparison by Service</h2>
-<p class="section-meta">Sorted by AWS spend descending. Diff = AWS − GCP On-Demand; <span class="green">green = GCP cheaper</span>, <span class="red">red = GCP more expensive</span>.</p>
-<div class="table-scroll"><table id="detail-table">
-  <tr>
-    {''.join(f'<th class="num">{label}</th>' for _, label, _ in _ACTIVE_COLUMNS)}
-    <th class="extra-col">Details</th>
-  </tr>
-  {detail_rows_html}
-</table></div>
-<p class="legend">* Diff = AWS − GCP On-Demand. Positive (green) = GCP cheaper; negative (red) = GCP costs more.</p>
-
-{discounts_block_html}
-
-{assumptions_block_html}
 
 {refinement_summary_block_html}
 
@@ -2446,6 +2485,48 @@ def main():
 </footer>
 
 </div><!-- /.page-body -->
+<script>
+(function () {{
+  var headers = document.querySelectorAll('#detail-table .section-header-row[data-toggle]');
+  headers.forEach(function (hdr) {{
+    function toggleSection() {{
+      var targetId = hdr.getAttribute('data-toggle');
+      var body = document.getElementById(targetId);
+      if (!body) return;
+      var expanded = hdr.getAttribute('aria-expanded') !== 'false';
+      var hint = hdr.querySelector('.sec-toggle-hint');
+      var countText = hint ? hint.textContent.split('·')[0].trim() : '';
+      if (expanded) {{
+        hdr.setAttribute('aria-expanded', 'false');
+        if (hint && countText) hint.textContent = countText + ' · click to expand';
+        body.classList.add('is-collapsing');
+        setTimeout(function () {{
+          if (hdr.getAttribute('aria-expanded') === 'false') {{
+            body.classList.add('is-collapsed');
+            body.classList.remove('is-collapsing');
+          }}
+        }}, 210);
+      }} else {{
+        hdr.setAttribute('aria-expanded', 'true');
+        if (hint && countText) hint.textContent = countText + ' · click to collapse';
+        body.classList.remove('is-collapsed');
+        body.classList.add('is-collapsing');
+        void body.offsetHeight;
+        requestAnimationFrame(function () {{
+          body.classList.remove('is-collapsing');
+        }});
+      }}
+    }}
+    hdr.addEventListener('click', toggleSection);
+    hdr.addEventListener('keydown', function (e) {{
+      if (e.key === 'Enter' || e.key === ' ') {{
+        e.preventDefault();
+        toggleSection();
+      }}
+    }});
+  }});
+}})();
+</script>
 </body>
 </html>"""
 

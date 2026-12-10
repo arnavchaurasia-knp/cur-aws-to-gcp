@@ -138,6 +138,15 @@ def pill_html(ptype):
             f'{label}</span>')
 
 
+def _pill_for_product(ptype, product):
+    """Omit category pill when the product name already starts with that category word."""
+    label = (_PILL_LABELS.get(ptype, "Other") or "").strip().lower()
+    prod = str(product or "").strip().lower()
+    if label and (prod == label or prod.startswith(label + " ")):
+        return ""
+    return pill_html(ptype)
+
+
 def pct_badge(aws, gcp):
     if not aws or aws == 0:
         return ""
@@ -220,7 +229,7 @@ def _format_why_from_state(*, strategy, gcp_service, gcp_base_sku_name,
                            gcp_machine_type, lic_name, passthrough_reason,
                            rate_source, rate_region_basis, rate_region_used,
                            license_status, review_flags, forced_assumption_key,
-                           pipeline_note, mapper_note):
+                           pipeline_note, mapper_note, gcp_region=None):
     """Render the customer-facing "why" purely from structured decision state.
 
     This NEVER parses projection_note. projection_note is an output-only view
@@ -302,7 +311,10 @@ def _format_why_from_state(*, strategy, gcp_service, gcp_base_sku_name,
         tmpl = (_rs.RATE_REGION_BASIS.get(rbasis) or {}).get("note_template")
         if tmpl:
             try:
-                tmpl = tmpl.format(rate_region_used=rate_region_used or "another region")
+                tmpl = tmpl.format(
+                    gcp_region=gcp_region or "this region",
+                    rate_region_used=rate_region_used or "another region",
+                )
             except Exception:
                 pass
             primary_rows.append(row("Region", e(tmpl)))
@@ -1054,7 +1066,7 @@ def main():
             pct = abs(diff) / aws * 100 if aws else 0
             rows_html += (
                 f"<tr>"
-                f"<td>{pill_html(ptype)}{_html.escape(str(product or ''))}</td>"
+                f"<td>{_pill_for_product(ptype, product)}{_html.escape(str(product or ''))}</td>"
                 f"<td style='color:#5F6368;font-size:12px'>{_html.escape(str(gcp_service or ''))}</td>"
                 f"<td class='num'>{fmt(aws)}</td>"
                 f"<td class='num'>{fmt(gcp)}</td>"
@@ -1120,7 +1132,7 @@ def main():
          st_passthrough_reason, st_rate_source, st_rate_region_basis, st_rate_region_used, st_license_status, st_review_flags, st_forced_assumption_key, st_pipeline_note, st_mapper_note) = r
 
         ptype  = pill_type(gcp_svc, product)
-        p_html = pill_html(ptype)
+        p_html = _pill_for_product(ptype, product)
         aws    = aws or 0.0
         aws_od_est = aws_cost_od_est if aws_cost_od_est is not None else aws
 
@@ -1191,6 +1203,7 @@ def main():
             forced_assumption_key=st_forced_assumption_key,
             pipeline_note=st_pipeline_note,
             mapper_note=st_mapper_note,
+            gcp_region=gcp_region,
         )
 
         basis_tag = f' <span class="basis-tag" style="font-size:10px;color:#5F6368" title="OD basis: {_html.escape(str(od_basis))}">[{_html.escape(str(od_basis))}]</span>' if od_basis else ""

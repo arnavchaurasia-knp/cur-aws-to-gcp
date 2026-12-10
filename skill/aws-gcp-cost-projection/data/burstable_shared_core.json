@@ -1,0 +1,34 @@
+{
+  "_meta": {
+    "description": "Shared-core E2 burstable machine-type sizing for AWS t2/t3/t3a micro, small, medium.",
+    "source_url": "https://cloud.google.com/compute/all-pricing#e2_shared-core_machine_types",
+    "verified_date": "2026-12-10"
+  },
+  "shared_core_sizes": {
+    "micro": {
+      "gcp_machine_type": "e2-micro",
+      "vcpu_shared": 2,
+      "vcpu_fraction": 0.25,
+      "ram_gib": 1.0,
+      "us_central1_hourly_usd": 0.00838,
+      "note": "Shared-core e2-micro (2 vCPU burstable / 0.25 sustained vCPU, 1 GiB RAM)"
+    },
+    "small": {
+      "gcp_machine_type": "e2-small",
+      "vcpu_shared": 2,
+      "vcpu_fraction": 0.5,
+      "ram_gib": 2.0,
+      "us_central1_hourly_usd": 0.01675,
+      "note": "Shared-core e2-small (2 vCPU burstable / 0.5 sustained vCPU, 2 GiB RAM)"
+    },
+    "medium": {
+      "gcp_machine_type": "e2-medium",
+      "vcpu_shared": 2,
+      "vcpu_fraction": 1.0,
+      "ram_gib": 4.0,
+      "us_central1_hourly_usd": 0.03351,
+      "note": "Shared-core e2-medium (2 vCPU burstable / 1.0 sustained vCPU, 4 GiB RAM)"
+    }
+  },
+  "eligible_aws_prefixes": ["t2", "t3", "t3a"]
+}

@@ -117,6 +117,28 @@ def load_assumptions(job_dir: str | None = None) -> dict:
             else:
                 _LAST_REJECTIONS.pop("aurora_acu", None)
 
+    # Sanity-check numeric overrides that differ sharply (>2x or ==0) from defaults.
+    for k, dv in defaults.items():
+        if k in _VALUE_SENTINEL_PASSTHROUGH_KEYS:
+            continue
+        if isinstance(dv, bool) or not isinstance(dv, (int, float)) or dv <= 0:
+            continue
+        rv = res.get(k)
+        if isinstance(rv, bool) or not isinstance(rv, (int, float)):
+            continue
+        if rv == 0 or rv > dv * 2.0 or rv < dv * 0.5:
+            try:
+                from diagnostics import diag, WARN
+                diag(
+                    WARN,
+                    "assumption_sanity_warning",
+                    "config_loader",
+                    f"Assumption '{k}' override ({rv}) differs sharply from default ({dv}); verify units/intent.",
+                    job_dir=target_dir,
+                )
+            except Exception:
+                pass
+
     return res
 
 

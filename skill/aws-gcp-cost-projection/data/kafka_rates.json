@@ -1,0 +1,34 @@
+{
+  "_meta": {
+    "description": "Regional Managed Service for Apache Kafka rates (USD) for synthetic catalog injection.",
+    "source_url": "https://cloud.google.com/managed-service-for-apache-kafka/pricing",
+    "verified_date": "2026-12-10"
+  },
+  "default_dcu_cpuram_usd": 0.09,
+  "default_dcu_connect_usd": 0.12,
+  "default_local_storage_usd": 0.17,
+  "default_longterm_storage_usd": 0.10,
+  "regions": {
+    "us-central1":              { "dcu_cpuram_usd": 0.09,    "dcu_connect_usd": 0.12,   "local_storage_usd": 0.17,   "longterm_storage_usd": 0.10 },
+    "us-east1":                 { "dcu_cpuram_usd": 0.09,    "dcu_connect_usd": 0.12,   "local_storage_usd": 0.17,   "longterm_storage_usd": 0.10 },
+    "us-east4":                 { "dcu_cpuram_usd": 0.099,   "dcu_connect_usd": 0.132,  "local_storage_usd": 0.187,  "longterm_storage_usd": 0.11 },
+    "us-east5":                 { "dcu_cpuram_usd": 0.09,    "dcu_connect_usd": 0.12,   "local_storage_usd": 0.17,   "longterm_storage_usd": 0.10 },
+    "us-south1":                { "dcu_cpuram_usd": 0.099,   "dcu_connect_usd": 0.132,  "local_storage_usd": 0.187,  "longterm_storage_usd": 0.11 },
+    "us-west1":                 { "dcu_cpuram_usd": 0.09,    "dcu_connect_usd": 0.12,   "local_storage_usd": 0.17,   "longterm_storage_usd": 0.10 },
+    "us-west2":                 { "dcu_cpuram_usd": 0.108,   "dcu_connect_usd": 0.144,  "local_storage_usd": 0.204,  "longterm_storage_usd": 0.12 },
+    "us-west3":                 { "dcu_cpuram_usd": 0.108,   "dcu_connect_usd": 0.144,  "local_storage_usd": 0.204,  "longterm_storage_usd": 0.12 },
+    "us-west4":                 { "dcu_cpuram_usd": 0.099,   "dcu_connect_usd": 0.132,  "local_storage_usd": 0.187,  "longterm_storage_usd": 0.11 },
+    "northamerica-northeast1":  { "dcu_cpuram_usd": 0.099,   "dcu_connect_usd": 0.132,  "local_storage_usd": 0.187,  "longterm_storage_usd": 0.11 },
+    "southamerica-east1":       { "dcu_cpuram_usd": 0.1215,  "dcu_connect_usd": 0.162,  "local_storage_usd": 0.2295, "longterm_storage_usd": 0.135 },
+    "europe-west1":             { "dcu_cpuram_usd": 0.099,   "dcu_connect_usd": 0.132,  "local_storage_usd": 0.187,  "longterm_storage_usd": 0.11 },
+    "europe-west2":             { "dcu_cpuram_usd": 0.108,   "dcu_connect_usd": 0.144,  "local_storage_usd": 0.204,  "longterm_storage_usd": 0.12 },
+    "europe-west3":             { "dcu_cpuram_usd": 0.117,   "dcu_connect_usd": 0.156,  "local_storage_usd": 0.221,  "longterm_storage_usd": 0.13 },
+    "europe-west4":             { "dcu_cpuram_usd": 0.099,   "dcu_connect_usd": 0.132,  "local_storage_usd": 0.187,  "longterm_storage_usd": 0.11 },
+    "europe-north1":            { "dcu_cpuram_usd": 0.099,   "dcu_connect_usd": 0.132,  "local_storage_usd": 0.187,  "longterm_storage_usd": 0.11 },
+    "asia-east1":               { "dcu_cpuram_usd": 0.108,   "dcu_connect_usd": 0.144,  "local_storage_usd": 0.204,  "longterm_storage_usd": 0.12 },
+    "asia-northeast1":          { "dcu_cpuram_usd": 0.11475, "dcu_connect_usd": 0.153,  "local_storage_usd": 0.2168, "longterm_storage_usd": 0.1275 },
+    "asia-south1":              { "dcu_cpuram_usd": 0.108,   "dcu_connect_usd": 0.144,  "local_storage_usd": 0.204,  "longterm_storage_usd": 0.12 },
+    "asia-southeast1":          { "dcu_cpuram_usd": 0.108,   "dcu_connect_usd": 0.144,  "local_storage_usd": 0.204,  "longterm_storage_usd": 0.12 },
+    "australia-southeast1":     { "dcu_cpuram_usd": 0.1215,  "dcu_connect_usd": 0.162,  "local_storage_usd": 0.2295, "longterm_storage_usd": 0.135 }
+  }
+}

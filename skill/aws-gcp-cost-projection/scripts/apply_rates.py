@@ -22,7 +22,7 @@ JOB_DIR = os.getcwd()
 DB_PATH = os.path.join(JOB_DIR, "projection-audit", "projection.duckdb")
 SKILL_DIR = os.environ.get("SKILL_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(SKILL_DIR, "data")
-CATALOG_DB = catalog_db.CATALOG_DB
+CATALOG_DB = os.path.join(DATA_DIR, "catalog.duckdb")
 
 _REVIEW_CONFIG = load_data_config("review-config")
 _CATALOG_MAX_BUILD_AGE_DAYS = _REVIEW_CONFIG.get("catalog_max_build_age_days", 14)
@@ -104,27 +104,32 @@ def inject_oracle_rates(conn):
 
 def inject_kafka_rates(conn):
     """Insert pinned Managed Service for Apache Kafka rates into gcp_sku_rates.
-    Rates per cloud.google.com/managed-service-for-apache-kafka/pricing (bxw-verified 2026-11-19):
-    - CPU and RAM: $0.09 / DCU-h (1 DCU = 0.6 vCPU + 0.1 GiB RAM)
-    - Connect CPU and RAM: $0.12 / DCU-h (1 MCU = 1 vCPU + 4 GiB = 1.0 DCU)
-    - Local Storage: $0.17 / GiB-mo ($0.000232877 / GiB-h)
-    - Long-term Storage: $0.10 / GiB-mo ($0.000136986 / GiB-h)
-    Source: https://cloud.google.com/managed-service-for-apache-kafka/pricing
+    Regional rates are loaded from data/kafka_rates.json
+    (source: https://cloud.google.com/managed-service-for-apache-kafka/pricing).
     """
-    kafka_skus = [
-        ("KAFKA-DCU-CPURAM", "Managed Service for Apache Kafka: CPU and RAM (DCU)", "DCU-hour", 0.09),
-        ("KAFKA-DCU-CONNECT", "Managed Service for Apache Kafka: Connect CPU and RAM (DCU)", "DCU-hour", 0.12),
-        ("KAFKA-LOCAL-STORAGE", "Managed Service for Apache Kafka: Local Storage", "GiBy.mo", 0.17),
-        ("KAFKA-LONGTERM-STORAGE", "Managed Service for Apache Kafka: Long-term Storage", "GiBy.mo", 0.10),
-    ]
+    import config_loader as _cfg
+    kcfg = _cfg.load_data_config("kafka_rates") or {}
+    reg_rates = kcfg.get("regions") or {}
+    def_cpuram = float(kcfg.get("default_dcu_cpuram_usd", 0.09))
+    def_connect = float(kcfg.get("default_dcu_connect_usd", 0.12))
+    def_local = float(kcfg.get("default_local_storage_usd", 0.17))
+    def_longterm = float(kcfg.get("default_longterm_storage_usd", 0.10))
+
     regions = [
         "global", "us-east4", "us-east1", "us-central1", "us-west1", "us-west2", "us-south1",
         "europe-west1", "europe-west2", "europe-west3", "europe-west4", "europe-west9",
         "europe-north1", "asia-southeast1", "asia-northeast1", "asia-south1",
         "australia-southeast1", "southamerica-east1", "me-central1",
     ]
-    for sku_id, sku_name, unit, rate in kafka_skus:
-        for reg in regions:
+    for reg in regions:
+        rr = reg_rates.get(reg) or {}
+        sku_rows = [
+            ("KAFKA-DCU-CPURAM", "Managed Service for Apache Kafka: CPU and RAM (DCU)", "DCU-hour", float(rr.get("dcu_cpuram_usd", def_cpuram))),
+            ("KAFKA-DCU-CONNECT", "Managed Service for Apache Kafka: Connect CPU and RAM (DCU)", "DCU-hour", float(rr.get("dcu_connect_usd", def_connect))),
+            ("KAFKA-LOCAL-STORAGE", "Managed Service for Apache Kafka: Local Storage", "GiBy.mo", float(rr.get("local_storage_usd", def_local))),
+            ("KAFKA-LONGTERM-STORAGE", "Managed Service for Apache Kafka: Long-term Storage", "GiBy.mo", float(rr.get("longterm_storage_usd", def_longterm))),
+        ]
+        for sku_id, sku_name, unit, rate in sku_rows:
             conn.execute(
                 """
                 INSERT INTO gcp_sku_rates VALUES

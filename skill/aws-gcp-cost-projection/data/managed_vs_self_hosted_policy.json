@@ -1,0 +1,24 @@
+{
+  "_meta": {
+    "description": "Policy for AWS managed services without a 1:1 GCP managed equivalent.",
+    "verified_date": "2026-12-10"
+  },
+  "services": {
+    "AWSTransfer": {
+      "policy": "passthrough",
+      "passthrough_reason": "no_gcp_equivalent",
+      "gcp_service": "Manual Review",
+      "note": "AWS Transfer Family (SFTP/FTPS/FTP) has no managed GCP equivalent — options are Storage Transfer Service (batch), self-managed SFTP on Compute Engine, or marketplace partner. Passthrough at AWS cost."
+    },
+    "AmazonES": {
+      "policy": "self_managed_compute",
+      "gcp_service": "Compute Engine",
+      "note": "Amazon OpenSearch Service -> self-managed OpenSearch on Compute Engine / GKE (no 1:1 Google-managed OpenSearch service; operational overhead not included)."
+    },
+    "AmazonMSK": {
+      "policy": "managed_target_with_sizing_disclosure",
+      "gcp_service": "Managed Service for Apache Kafka",
+      "note": "Amazon MSK -> Managed Service for Apache Kafka (DCU-hour compute + local/long-term storage model differs from AWS broker-hour + EBS)."
+    }
+  }
+}

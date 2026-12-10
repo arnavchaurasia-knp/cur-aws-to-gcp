@@ -1,0 +1,22 @@
+{
+  "_meta": {
+    "description": "Local SSD / Titanium SSD machine-family compatibility and -lssd shape mapping for GCE.",
+    "source_url": "https://cloud.google.com/compute/docs/disks/local-ssd#lssd_machine_types",
+    "verified_date": "2026-12-10"
+  },
+  "lssd_families": {
+    "C4":  { "lssd_shape_suffix": "-lssd", "sku_desc": "C4 Instance Local SSD",  "fallback_sku_desc": "SSD backed Local Storage", "note": "C4 uses Titanium SSD via -lssd machine types." },
+    "C4A": { "lssd_shape_suffix": "-lssd", "sku_desc": "C4A Instance Local SSD", "fallback_sku_desc": "SSD backed Local Storage", "note": "C4A (Axion Arm) uses Titanium SSD via -lssd machine types." },
+    "C4D": { "lssd_shape_suffix": "-lssd", "sku_desc": "C4D Instance Local SSD", "fallback_sku_desc": "SSD backed Local Storage", "note": "C4D (AMD Turin) uses Titanium SSD via -lssd machine types." },
+    "C3":  { "lssd_shape_suffix": "-lssd", "sku_desc": "C3 Instance Local SSD",  "fallback_sku_desc": "SSD backed Local Storage", "note": "C3 uses Titanium SSD via -lssd machine types." },
+    "C3D": { "lssd_shape_suffix": "-lssd", "sku_desc": "C3D Instance Local SSD", "fallback_sku_desc": "SSD backed Local Storage", "note": "C3D uses Titanium SSD via -lssd machine types." }
+  },
+  "non_lssd_fallback_family": {
+    "N4D": "C4D",
+    "N4":  "C4",
+    "E2":  "N2",
+    "T2A": "C4A",
+    "T2D": "N2D"
+  },
+  "default_local_ssd_sku": "SSD backed Local Storage"
+}

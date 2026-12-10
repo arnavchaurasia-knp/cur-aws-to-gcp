@@ -2731,6 +2731,26 @@ def map_flat_hourly(rows):
     enterprise_enrollment_priced_months = set()
     _, months_known = months_covered(rows)
     for r in rows:
+        # S3.3: AWS Transfer Family (SFTP/FTPS/FTP) has no managed GCP equivalent.
+        _prod_low = (r.get("product") or "").lower()
+        if "transfer family" in _prod_low or "awstransfer" in _prod_low:
+            _msh_cfg = _cfg("managed_vs_self_hosted_policy") or {}
+            _tf_pol = (_msh_cfg.get("services") or {}).get("AWSTransfer") or {}
+            out.append({
+                "aws_li_key":         r["aws_li_key"],
+                "gcp_service":        _tf_pol.get("gcp_service", "Manual Review"),
+                "gcp_sku_id":         None,
+                "gcp_sku_name":       None,
+                "component":          "hourly",
+                "strategy":           _tf_pol.get("policy", "passthrough"),
+                "passthrough_reason": _tf_pol.get("passthrough_reason", "no_gcp_equivalent"),
+                "unit_multiplier":    1.0,
+                "gcp_region":         r.get("gcp_region") or "global",
+                "projection_note":    _tf_pol.get("note", "AWS Transfer Family has no managed GCP equivalent; passthrough at AWS cost."),
+                "mapping_confidence": 0.60,
+            })
+            continue
+
         # AWS WAF WebACL/Rule fixed fees — dedicated branch (not a plain
         # FLAT_HOURLY_MAP entry) because total_usage's real unit varies by
         # bill format: CUR-format "WebACL-Hour"/"Rule-Hour" usage_type tokens
@@ -2756,7 +2776,7 @@ def map_flat_hourly(rows):
             mult = 1.0 if already_in_months else (1.0 / 730.0)
             gcp_region = r.get("gcp_region") or "global"
             sku_id = resolve_sku("Networking", desc, gcp_region)
-            out.append({
+            entry = {
                 "aws_li_key":       r["aws_li_key"],
                 "gcp_service":      "Networking",
                 "gcp_sku_id":       sku_id if sku_id else None,
@@ -2769,7 +2789,12 @@ def map_flat_hourly(rows):
                                      f"(flat $/month per cloud.google.com/armor/pricing; total_usage detected as "
                                      f"{'month-denominated' if already_in_months else 'raw hours, converted via /730'})"),
                 "mapping_confidence": 0.80,
-            })
+            }
+            if not sku_id:
+                entry["passthrough_reason"] = (
+                    "no_rate_in_region" if gcp_region and gcp_region != "global" else "unresolved_sku"
+                )
+            out.append(entry)
             continue
 
         # AWS WAF Bot Control managed-rule-group / Fraud Control / Anti-DDoS fixed
@@ -4246,7 +4271,7 @@ def map_per_request(rows):
             sku_id = sku_meta.sku_id if sku_meta else None
             if not sku_id:
                 strategy = "passthrough"
-        out.append({
+        entry = {
             "aws_li_key":         r["aws_li_key"],
             "gcp_service":        service,
             "gcp_sku_id":         sku_id,
@@ -4257,7 +4282,17 @@ def map_per_request(rows):
             "gcp_region":         r.get("gcp_region"),
             "projection_note":    note,
             "mapping_confidence": confidence,
-        })
+        }
+        if strategy == "passthrough":
+            if service in (GCP_PUBSUB, "Cloud Armor") or service in GCP_AI_SERVICES:
+                entry["passthrough_reason"] = "unit_model_mismatch"
+            elif service == "API Gateway" or not service:
+                entry["passthrough_reason"] = "no_gcp_equivalent"
+            elif sku_name and not sku_id:
+                entry["passthrough_reason"] = "no_rate_in_region"
+            else:
+                entry["passthrough_reason"] = "no_gcp_equivalent"
+        out.append(entry)
     return out
 
 
@@ -6302,7 +6337,7 @@ def map_quicksight(rows):
         blob = f"{ut} {op}"
         gcp_region = r.get("gcp_region")
 
-        if re.search(r"q-?topic|q-?search|\bq\b.*question|nlq", blob):
+        if re.search(r"q-?topic|q-?search|amazon-q-qs|\bq\b.*question|nlq", blob):
             out.append({
                 "aws_li_key":         r["aws_li_key"],
                 "gcp_service":        "Looker Studio Pro",
@@ -9553,6 +9588,16 @@ def map_compute_burstable(rows: list[dict]) -> list[dict]:
             continue
 
         vcpu, ram_gib = specs
+        _sc_cfg = _cfg("burstable_shared_core") or {}
+        _itype_prefix, _, _itype_size = itype.partition(".")
+        _shared_core = (
+            _sc_cfg.get("shared_core_sizes", {}).get(_itype_size)
+            if _itype_prefix in (_sc_cfg.get("eligible_aws_prefixes") or [])
+            else None
+        )
+        if _shared_core:
+            vcpu = float(_shared_core["vcpu_fraction"])
+            ram_gib = float(_shared_core["ram_gib"])
         # This is the ACTUAL, primary handler for burstable EC2 rows —
         # classify_mechanics.py routes t2/t3/t3a/t4g rows here BEFORE they
         # ever reach family_mapper.py's map_gce_row(), which only sees
@@ -10603,10 +10648,15 @@ def map_gce_row(r, parsed):
 
     # Local SSD Suffix Handling or Storage Optimized (P-11 / AR-3)
     if "d" in parsed["suffixes"] or parsed["prefix"] in ("i", "im", "is", "d", "h"):
-        ssd_desc = f"{gcp_family} Instance Local SSD"
+        _lssd_cfg = _cfg("local_ssd_families") or {}
+        _lssd_fams = _lssd_cfg.get("lssd_families", {})
+        _lssd_fallback = _lssd_cfg.get("non_lssd_fallback_family", {})
+        _ssd_family = gcp_family if gcp_family in _lssd_fams else _lssd_fallback.get(gcp_family, gcp_family)
+        _fam_meta = _lssd_fams.get(_ssd_family, {})
+        ssd_desc = _fam_meta.get("sku_desc") or f"{_ssd_family} Instance Local SSD"
         ssd_sku = resolve_sku("Compute Engine", ssd_desc, gcp_region)
         if not ssd_sku:
-            ssd_desc = "SSD backed Local Storage"
+            ssd_desc = _fam_meta.get("fallback_sku_desc") or _lssd_cfg.get("default_local_ssd_sku", "SSD backed Local Storage")
             ssd_sku = resolve_sku("Compute Engine", ssd_desc, gcp_region)
         _AVG_HOURS_PER_MONTH = 730.0
         clean_itype = (r.get("instance_type") or "").strip()

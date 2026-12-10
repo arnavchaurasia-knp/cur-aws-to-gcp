@@ -3251,6 +3251,38 @@
     ],
     "charge_types": [
       {
+        "id": "eks_extended_support",
+        "description": "EKS Extended Support surcharge for EOL Kubernetes versions -> GKE Extended Period Kubernetes Clusters ($0.50/cluster-hr).",
+        "match": {
+          "any_field_re": "ExtendedSupport|extended support"
+        },
+        "mechanic": "flat_hourly",
+        "strategy": "map",
+        "gcp_target": {
+          "service": "Kubernetes Engine",
+          "sku_name": "Extended Period Kubernetes Clusters",
+          "sku_id": "6E15-CD04-4DC0",
+          "rate_usd": 0.5,
+          "unit": "h",
+          "source": "https://cloud.google.com/kubernetes-engine/pricing (verified 2026-12-10: $0.50/cluster-hr)"
+        },
+        "fields": [
+          {
+            "name": "cluster_hours",
+            "cur_column": "lineItem/UsageAmount",
+            "source": "cur",
+            "required": true
+          },
+          {
+            "name": "region",
+            "cur_column": "product/region",
+            "source": "cur",
+            "required": true
+          }
+        ],
+        "source_rule": "flat_hourly (EKS ExtendedSupport)"
+      },
+      {
         "id": "eks_cluster_hours",
         "description": "Cluster management $0.10/hr -> GKE cluster mgmt fee (exact parity).",
         "match": {
@@ -5343,6 +5375,25 @@
       "AWSTransitGateway"
     ],
     "charge_types": [
+      {
+        "id": "nat_bytes",
+        "description": "NAT Gateway per-GB data processed -> Cloud NAT Data Processing ($0.045/GiB).",
+        "match": {
+          "any_field_re": "NatGateway-Bytes|GB Data Processed|Data Processed by NAT"
+        },
+        "mechanic": "flat_hourly",
+        "strategy": "map",
+        "gcp_target": {
+          "service": "Networking",
+          "sku_name": "Networking Cloud Nat Data Processing",
+          "sku_id": "015F-5732-FFF0",
+          "rate_usd": 0.045,
+          "unit": "GiBy",
+          "source": "https://cloud.google.com/nat/pricing (verified 2026-12-10: $0.045/GiB)"
+        },
+        "fields": [],
+        "source_rule": "flat_hourly (NAT bytes)"
+      },
       {
         "id": "vpc_tgw_data",
         "description": "Transit Gateway data processed -> inter-zone/region egress.",

@@ -2693,6 +2693,7 @@ def map_flat_hourly(rows):
     nat_gw_rows = [
         r for r in rows
         if re.search(r"NatGateway-Hours|NatGateway", f"{r.get('usage_type') or ''} {r.get('operation') or ''}", re.IGNORECASE)
+        and not re.search(r"NatGateway-Bytes|Data Processed|GB Data", f"{r.get('usage_type') or ''} {r.get('operation') or ''}", re.IGNORECASE)
     ]
     tot_nat_hours = sum(float(r.get("total_usage") or 0.0) for r in nat_gw_rows)
     n_gateways = max(1, round(tot_nat_hours / 730.0))
@@ -2871,8 +2872,89 @@ def map_flat_hourly(rows):
             })
             continue
 
-        # P-15: NAT Gateway — split Public vs Private and model Cloud NAT per-VM
+        # §A: NAT Gateway per-GB data processed -> Cloud NAT Data Processing (NOT Uptime!)
         combined_nat = f"{r.get('usage_type') or ''} {r.get('product') or ''} {r.get('operation') or ''}"
+        ut_op_lower = f"{r.get('usage_type') or ''} {r.get('operation') or ''}".lower()
+        is_nat_bytes = (
+            "natgateway-bytes" in ut_op_lower
+            or (
+                "natgateway" in combined_nat.lower()
+                and any(tok in (r.get("operation") or "").lower() for tok in ("data processed", "gb data", "per gb"))
+            )
+        )
+        if is_nat_bytes:
+            is_private = bool(re.search(r"PrivateNat|\bPrivate\b", ut_op_lower, re.IGNORECASE))
+            gcp_region = r.get("gcp_region")
+            if not gcp_region or gcp_region == "global":
+                ut_str = r.get("usage_type") or ""
+                m_reg = _UT_PREFIX_RE.match(ut_str)
+                if m_reg:
+                    gcp_region = _UT_PREFIX_TO_GCP.get(m_reg.group(1).lower(), gcp_region)
+            _nat_desc = "Networking Private Nat Data Processing" if is_private else "Networking Cloud Nat Data Processing"
+            _nat_sku = resolve_sku("Networking", _nat_desc, gcp_region)
+            _nat_entry = {
+                "aws_li_key":         r["aws_li_key"],
+                "gcp_service":        "Networking",
+                "gcp_sku_id":         _nat_sku if _nat_sku else None,
+                "gcp_sku_name":       _nat_desc,
+                "component":          "transfer",
+                "strategy":           "map" if _nat_sku else "passthrough",
+                "unit_multiplier":    1.0,
+                "gcp_region":         gcp_region,
+                "projection_note":    (
+                    f"NAT Gateway data processed -> {_nat_desc}. "
+                    "Source: https://cloud.google.com/nat/pricing (verified 2026-12-10)"
+                    + _no_rate_suffix(_nat_sku, gcp_region)
+                ),
+                "mapping_confidence": 0.90 if _nat_sku else 0.60,
+            }
+            if _nat_sku:
+                _nat_entry["gcp_sku_unit"] = _nat_sku.unit
+            else:
+                _nat_entry["passthrough_reason"] = "no_rate_in_region"
+            out.append(_nat_entry)
+            continue
+
+        # §C: EKS ExtendedSupport -> GKE Extended Period Kubernetes Clusters (never silent base GKE fee)
+        if ("eks" in combined_nat.lower() or "kubernetes" in combined_nat.lower()) and "extended" in combined_nat.lower() and "support" in combined_nat.lower():
+            _eks_cts = (_cfg("service_specs") or {}).get("eks", {}).get("charge_types", [])
+            _eks_gt = next((c.get("gcp_target", {}) for c in _eks_cts if c.get("id") == "eks_extended_support"), {})
+            _gke_svc = _eks_gt.get("service", "Kubernetes Engine")
+            _gke_sku_name = _eks_gt.get("sku_name", "Extended Period Kubernetes Clusters")
+            _gke_src = _eks_gt.get("source", "https://cloud.google.com/kubernetes-engine/pricing")
+            gcp_region = r.get("gcp_region")
+            _gke_sku = resolve_sku(_gke_svc, _gke_sku_name, gcp_region)
+            if _gke_sku:
+                out.append({
+                    "aws_li_key":         r["aws_li_key"],
+                    "gcp_service":        _gke_svc,
+                    "gcp_sku_id":         _gke_sku,
+                    "gcp_sku_name":       _gke_sku_name,
+                    "component":          "hourly",
+                    "strategy":           "map",
+                    "unit_multiplier":    1.0,
+                    "gcp_region":         gcp_region,
+                    "gcp_sku_unit":       _gke_sku.unit,
+                    "projection_note":    f"EKS ExtendedSupport -> {_gke_sku_name}. Source: {_gke_src}",
+                    "mapping_confidence": 0.90,
+                })
+            else:
+                out.append({
+                    "aws_li_key":         r["aws_li_key"],
+                    "gcp_service":        _gke_svc,
+                    "gcp_sku_id":         None,
+                    "gcp_sku_name":       None,
+                    "component":          "hourly",
+                    "strategy":           "passthrough",
+                    "passthrough_reason": "no_gcp_equivalent",
+                    "unit_multiplier":    1.0,
+                    "gcp_region":         gcp_region,
+                    "projection_note":    f"EKS ExtendedSupport -> no reachable GKE extended-support SKU in {gcp_region}; passthrough ({_gke_src})",
+                    "mapping_confidence": 0.60,
+                })
+            continue
+
+        # P-15: NAT Gateway — split Public vs Private and model Cloud NAT per-VM
         if re.search(r"NatGateway-Hours|NatGateway", combined_nat, re.IGNORECASE):
             ut_op = f"{r.get('usage_type') or ''} {r.get('operation') or ''}"
             is_private = bool(re.search(r"PrivateNat|\bPrivate\b", ut_op, re.IGNORECASE))
@@ -11153,7 +11235,50 @@ def map_db_row(r, parsed):
         ram_entry["gcp_sku_id"] = str(ram_sku)
         ram_entry["gcp_sku_unit"] = ram_sku.unit
 
-    return [core_entry, ram_entry]
+    out_entries = [core_entry, ram_entry]
+
+    # §B: RDS License-Included (LI) SQL Server -> carry db_license component to GCP side
+    _li_blob = f"{prod_op} {r.get('license_model') or ''}".lower()
+    _is_li = ("(li)" in _li_blob or "license included" in _li_blob) and "byol" not in _li_blob
+    if cloud_sql_engine == "SQL Server" and _is_li:
+        _lic_cfg = _cfg("sql_server_licensing") or {}
+        _eds = _lic_cfg.get("editions", {})
+        _lic_svc = _lic_cfg.get("gcp_service", "Compute Engine")
+        if "express" in _li_blob or " exp " in _li_blob or "(exp" in _li_blob:
+            _ed_key = "express"
+        elif "enterprise" in _li_blob or " ee " in _li_blob:
+            _ed_key = "enterprise"
+        else:
+            _ed_key = "standard"
+
+        _ed_info = _eds.get(_ed_key, {})
+        if _ed_info and not _ed_info.get("free"):
+            _min_vcpu = int(_ed_info.get("min_vcpu", 4))
+            _gt4 = float(vcpus) > _min_vcpu
+            _lic_sku_id = _ed_info.get("sku_gt4") if _gt4 else _ed_info.get("sku_le4")
+            _lic_mult = float(vcpus) if _gt4 else 1.0
+            _lic_label = _ed_info.get("label", "SQL Server license")
+            if _lic_sku_id:
+                out_entries.append({
+                    "aws_li_key":         aws_key,
+                    "gcp_service":        _lic_svc,
+                    "gcp_sku_id":         _lic_sku_id,
+                    "gcp_sku_name":       _lic_label,
+                    "component":          "db_license",
+                    "strategy":           "map",
+                    "unit_multiplier":    _lic_mult,
+                    "gcp_region":         gcp_region,
+                    "gcp_sku_unit":       "h",
+                    "projection_note":    (
+                        f"RDS SQL Server (LI) -> {_lic_label} ({'per-vCPU' if _gt4 else '1-4 vCPU flat'} SKU). "
+                        "Source: https://cloud.google.com/sql/pricing (verified 2026-12-10)"
+                    ),
+                    "mapping_confidence": engine_confidence,
+                    "is_workload":        True,
+                    "break_down":         True,
+                })
+
+    return out_entries
 
 
 # ─── SageMaker sub-type constants ────────────────────────────────────────────

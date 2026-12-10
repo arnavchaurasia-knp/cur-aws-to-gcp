@@ -1,0 +1,27 @@
+{
+  "_meta": {
+    "purpose": "Single source of truth for SQL Server License-Included (LI) GCP licensing SKUs (P0).",
+    "source": "https://cloud.google.com/sql/pricing (verified 2026-12-10: SQL Server Standard ~$0.12/vCPU-hr, Enterprise ~$0.399/vCPU-hr, 4-vCPU minimum per VM, Express free)"
+  },
+  "gcp_service": "Compute Engine",
+  "editions": {
+    "enterprise": {
+      "sku_le4": "0BA1-9A4F-3F6A",
+      "sku_gt4": "0810-E21D-8709",
+      "rate_usd_per_vcpu": 0.399,
+      "min_vcpu": 4,
+      "label": "SQL Server Enterprise Edition license"
+    },
+    "standard": {
+      "sku_le4": "6B90-18D5-E700",
+      "sku_gt4": "F685-956C-2D64",
+      "rate_usd_per_vcpu": 0.12,
+      "min_vcpu": 4,
+      "label": "SQL Server Standard Edition license"
+    },
+    "express": {
+      "free": true,
+      "label": "SQL Server Express Edition (no license fee)"
+    }
+  }
+}

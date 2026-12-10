@@ -906,20 +906,25 @@ def main():
     except Exception as e:
         log.debug(f"word_overlap_by_service query failed: {e}")
 
-    # ── wins/losses (top 5 each, workload only, mapped rows) ─────────────────
+    _row_od_expr = (
+        "COALESCE(c.aws_od_cost, c.aws_amortized_cost)"
+        if "aws_od_cost" in _c_cols else "c.aws_amortized_cost"
+    )
+
+    # ── wins/losses (top 5 each, workload only, mapped rows, OD basis) ───────
     wl_rows = conn.execute(f"""
         WITH agg AS (
             SELECT c.product,
                    ANY_VALUE(m.gcp_service) AS gcp_service,
-                   c.aws_amortized_cost * {aws_fx_rate}     AS aws,
-                   SUM(COALESCE(p.gcp_cost_1yr_cud, p.gcp_projected_cost)) * {fx_rate} AS gcp
+                   {_row_od_expr} * {aws_fx_rate} AS aws,
+                   SUM(p.gcp_projected_cost) * {fx_rate} AS gcp
             FROM aws_li_catalog c
             JOIN aws_li_to_gcp_li m USING (aws_li_key)
             JOIN gcp_projection    p ON p.aws_li_key = c.aws_li_key
                                     AND p.component IS NOT DISTINCT FROM m.component
             WHERE c.is_workload AND m.strategy IN ('map','break_down')
-              AND c.aws_amortized_cost * {aws_fx_rate} > 5
-            GROUP BY c.aws_li_key, c.product, c.aws_amortized_cost
+              AND {_row_od_expr} * {aws_fx_rate} > 5
+            GROUP BY c.aws_li_key, c.product, {_row_od_expr}
         )
         SELECT product, gcp_service, aws, gcp, (aws - gcp) AS savings
         FROM agg WHERE savings IS NOT NULL
@@ -929,27 +934,27 @@ def main():
     gcp_wins  = [r for r in wl_rows if r[4] > 0][:6]
     gcp_loses = [r for r in reversed(wl_rows) if r[4] < 0][:6]
 
-    # ── under-projection suspects (R5) ────────────────────────────────────────
-    # Rows where GCP < 10% of AWS on material spend (aws > $50), strategy='map'.
+    # ── under-projection suspects (R5, OD basis) ──────────────────────────────
+    # Rows where GCP < 10% of AWS OD on material spend (aws_od > $50), strategy='map'.
     # These may reflect wrong SKU, missing components, or unit mismatch.
     # We do NOT clamp — GCP may genuinely be cheaper — but we flag them for review.
     under_proj_rows = conn.execute(f"""
         SELECT c.product,
                ANY_VALUE(m.gcp_service)      AS gcp_service,
                ANY_VALUE(m.gcp_sku_name)     AS gcp_sku,
-               c.aws_amortized_cost * {aws_fx_rate}          AS aws,
+               {_row_od_expr} * {aws_fx_rate}          AS aws,
                SUM(p.gcp_projected_cost) * {fx_rate}     AS gcp,
                STRING_AGG(DISTINCT m.projection_note, ' | ') AS notes
         FROM aws_li_catalog c
         JOIN aws_li_to_gcp_li m USING (aws_li_key)
         JOIN gcp_projection    p ON p.aws_li_key = c.aws_li_key
                                 AND p.component IS NOT DISTINCT FROM m.component
-        WHERE c.aws_amortized_cost * {aws_fx_rate} > 50
+        WHERE {_row_od_expr} * {aws_fx_rate} > 50
           AND m.strategy IN ('map', 'break_down')
-        GROUP BY c.aws_li_key, c.product, c.aws_amortized_cost
+        GROUP BY c.aws_li_key, c.product, {_row_od_expr}
         HAVING SUM(p.gcp_projected_cost) * {fx_rate} > 0
-           AND SUM(p.gcp_projected_cost) * {fx_rate} < 0.10 * c.aws_amortized_cost * {aws_fx_rate}
-        ORDER BY c.aws_amortized_cost DESC
+           AND SUM(p.gcp_projected_cost) * {fx_rate} < 0.10 * {_row_od_expr} * {aws_fx_rate}
+        ORDER BY {_row_od_expr} DESC
         LIMIT 20
     """).fetchall()
 
@@ -2435,7 +2440,7 @@ def main():
   </a>
   <span class="fc-footer-note">
     Report generated {now.strftime('%Y-%m-%dT%H:%M:%SZ')} UTC &nbsp;·&nbsp;
-    engine: {_html.escape(os.environ.get("AGY_MODEL") or _RS.get("default_engine") or "gemini-3.8-flash")} &nbsp;·&nbsp;
+    engine: {_html.escape(os.environ.get("AGY_MODEL") or _RS.get("default_engine") or "gemini-4-hydrogen-medium")} &nbsp;·&nbsp;
     settings v: {_rs_version} &nbsp;·&nbsp; Prices are estimates — verify with GCP Pricing Calculator before committing.
   </span>
 </footer>

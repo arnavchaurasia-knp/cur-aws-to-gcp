@@ -51,11 +51,6 @@ try:
 except (ImportError, ModuleNotFoundError):
     def get_trusted_mapping(*_a, **_k): return None
     def load_refresh_store(*_a, **_k): return {"mappings": {}}
-try:
-    from workload_resolver import is_row_workload
-except (ImportError, ModuleNotFoundError):  # pragma: no cover
-    def is_row_workload(r):
-        return r.get("is_workload") if r.get("is_workload") is not None else True
 
 _svc_cfg = _cfg("service-classification")
 
@@ -63,7 +58,7 @@ _svc_cfg = _cfg("service-classification")
 # apply_static_mappings.py — the LLM must NOT re-touch them, or it could
 # overwrite a stable deterministic mapping with a run-to-run-varying guess.
 DETERMINISTIC_GROUPS = frozenset({
-    "commitment_discount", "negative_cost",
+    "commitment_discount", "negative_cost", "ignore", "passthrough",
     "flat_hourly", "object_storage", "per_request",
     "block_storage", "data_transfer", "non_workload", "cloudwatch",
     "guardduty", "inspector", "marketplace_thirdparty", "quicksight", "redshift",
@@ -232,14 +227,7 @@ RULES = [
     (
         "non_workload",
         lambda r: (
-            (
-                not is_row_workload(r)
-                and (
-                    r.get("_bill_has_discounted_usage", True)
-                    or r.get("line_item_type") not in ("RIFee", "SavingsPlanRecurringFee")
-                )
-            )
-            or _ilike(r["product"], "Marketplace")
+            _ilike(r["product"], "Marketplace")
             or _ilike(r["product"], "Support")
             or _ilike(r["product"], "AWS Support")
             or _ilike(r["product"], "AWSMarketplace")
@@ -586,17 +574,6 @@ RULES = [
     (
         "block_storage",
         lambda r: (
-            # MSK (Kafka) broker storage is ordinary disk billed in GB-Mo — price
-            # it as storage, not as a Kafka broker-hour. CUR carries usage_type
-            # "Kafka.Storage..." (caught by the generic "Storage" branch below),
-            # but PDF/flat bills leave usage_type blank and put the signal in
-            # operation ("$0.12 per GB-Mo for storage ...") — without this those
-            # rows fall to misc. Broker-hour rows (unit=Hrs, "broker hour" in
-            # operation) do NOT match here and flow on to the msk rule.
-            (r.get("canonical") == "msk"
-             and ((r.get("unit") or "").lower() in ("gb-mo", "gb month", "gb-month")
-                  or _re(f"{r.get('usage_type', '')} {r.get('operation', '')}", r"storage")))
-            or
             # Confirmed real: rows with product="Amazon Elastic Block Store"
             # whose operation text unambiguously describes an S3-ONLY storage
             # class ("One Zone-Infrequent Access", "Glacier", etc. — EBS has
@@ -1655,7 +1632,6 @@ def main():
     bf_expr = "billing_format" if "billing_format" in existing_cols else "NULL AS billing_format"
     pc_expr = "product_code" if "product_code" in existing_cols else "NULL AS product_code"
     cs_col_expr = "canonical_service" if "canonical_service" in existing_cols else "NULL AS canonical_service"
-    iw_expr = "is_workload" if "is_workload" in existing_cols else "TRUE AS is_workload"
     rows = con.execute(
         f"""
         SELECT
@@ -1673,8 +1649,7 @@ def main():
             instance_count,
             {bf_expr},
             {pc_expr},
-            {cs_col_expr},
-            {iw_expr}
+            {cs_col_expr}
         FROM aws_li_catalog
         """
     ).fetchall()
@@ -1683,7 +1658,7 @@ def main():
         "aws_li_key", "product", "usage_type", "operation",
         "unit", "line_item_type", "pricing_model", "aws_amortized_cost",
         "instance_type", "instance_vcpus", "instance_ram_gb", "instance_count",
-        "billing_format", "product_code", "canonical_service", "is_workload",
+        "billing_format", "product_code", "canonical_service",
     ]
 
     # --- Determine once, bill-wide, whether ignoring RIFee/SavingsPlanRecurringFee/
@@ -1734,7 +1709,7 @@ def main():
                 pass
 
     # Validate mechanic_group against known rule groups
-    known_groups = {group for group, _ in RULES} | {"misc"}
+    known_groups = {group for group, _ in RULES} | {"misc", "ignore", "passthrough"}
     written_groups = {g for g, _, _ in updates}
     unknown_groups = written_groups - known_groups
     if unknown_groups:

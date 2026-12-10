@@ -1,0 +1,27 @@
+{
+  "_meta": {
+    "basis": "No published AWS node/RPU -> BigQuery slot conversion exists. These are labelled assumptions, surfaced in the report, not silent hardcodes.",
+    "method": "node vCPU -> BigQuery slot at the stated ratio, priced at Enterprise edition slot-hour (the Redshift-equivalent managed tier).",
+    "verified_rates": "BigQuery Enterprise $0.06/slot-hr (US) / $0.069/slot-hr (Mumbai), cloud.google.com/bigquery/pricing, 2026-12-10; Redshift RA3 vCPUs from aws.amazon.com/redshift/pricing, 2026-12-10"
+  },
+  "edition": "enterprise",
+  "gcp_service": "BigQuery Reservation API",
+  "sku_name_prefix": "BigQuery Enterprise Edition for",
+  "slot_rate_usd_us": 0.06,
+  "node_vcpu": {
+    "ra3.large": 2,
+    "ra3.xlplus": 4,
+    "ra3.4xlarge": 12,
+    "ra3.16xlarge": 48,
+    "rg.4xlarge": 16,
+    "dc2.large": 2,
+    "dc2.8xlarge": 32,
+    "ds2.xlarge": 4,
+    "ds2.8xlarge": 36
+  },
+  "vcpu_to_slot_ratio": 1.0,
+  "rpu_vcpu": 2.0,
+  "rpu_to_slot_ratio": 1.0,
+  "is_assumption": true,
+  "confidence": 0.4
+}

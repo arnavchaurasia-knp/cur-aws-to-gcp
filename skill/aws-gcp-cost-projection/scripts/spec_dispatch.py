@@ -273,7 +273,7 @@ def dispatch(row: dict) -> dict | None:
         return None
 
     def _result(ct, group=None):
-        return {
+        res = {
             "service": canon,
             "charge_type": ct["id"],
             "group": group,
@@ -281,6 +281,10 @@ def dispatch(row: dict) -> dict | None:
             "fields": ct.get("fields", []),
             "field_state": _field_state(ct, row),
         }
+        for opt_k in ("strategy", "passthrough_reason", "gcp_target", "source", "assumptions_file"):
+            if opt_k in ct:
+                res[opt_k] = ct[opt_k]
+        return res
 
     for ct in spec.get("charge_types", []):
         if not _charge_type_matches(ct, row):

@@ -95,6 +95,7 @@ var intentionalPassthroughReasons = []string{
 	"service_policy_review",
 	"family_not_available_in_region",
 	"no_rate_in_region",
+	"no_deterministic_compute_equivalent",
 }
 
 // illegalPassthroughWhere is the single predicate for the no_illegal_passthroughs

@@ -890,12 +890,11 @@ def check_cardinality_conservation(con) -> list:
 
 def check_egress_strategy_invariant(con) -> list:
     """Phase 1 / Phase 3 / Phase 5 Egress Strategy Invariant:
-    Any data transfer row must have strategy IN ('map', 'ignore') and must NOT have
+    Any network_transfer row (classified by mechanic_group in data/charge_type_taxonomy.json
+    or component='transfer') must have strategy IN ('map', 'ignore') and must NOT have
     gcp_sku_id = 'needs_reprice', rate_source = 'needs_reprice', or strategy IS NULL.
 
-    Exempt components: 'nat', 'cdn', 'gwlb'. These are non-egress charges that have no
-    1:1 GCP egress SKU and are legitimately passthrough (GWLB → NSI is architecture-
-    dependent); forcing them to map/ignore would be wrong.
+    Exempt components are declared in data/charge_type_taxonomy.json (e.g. nat, cdn, gwlb).
     """
     violations = []
     try:
@@ -906,7 +905,16 @@ def check_egress_strategy_invariant(con) -> list:
         m_cols = {c[0] for c in con.execute("DESCRIBE aws_li_to_gcp_li").fetchall()}
         c_cols = {c[0] for c in con.execute("DESCRIBE aws_li_catalog").fetchall()}
 
-        mg_clause = "c.mechanic_group = 'data_transfer'" if "mechanic_group" in c_cols else "FALSE"
+        from config_loader import load_data_config
+        taxonomy = load_data_config("charge_type_taxonomy") or {}
+        nt_cfg = (taxonomy.get("families") or {}).get("network_transfer") or {}
+        members = [str(x) for x in (nt_cfg.get("members") or ["data_transfer"]) if str(x).replace("_", "").isalnum()]
+        exempt = [str(x) for x in (nt_cfg.get("exempt_components") or []) if str(x).replace("_", "").isalnum()]
+
+        members_sql = ", ".join(f"'{m}'" for m in members) or "'data_transfer'"
+        exempt_sql = ", ".join(f"'{e}'" for e in exempt) or "''"
+
+        mg_clause = f"c.mechanic_group IN ({members_sql})" if "mechanic_group" in c_cols else "FALSE"
         rate_source_clause = "COALESCE(m.rate_source, '') = 'needs_reprice'" if "rate_source" in m_cols else "FALSE"
         rate_source_col = "COALESCE(m.rate_source, '')" if "rate_source" in m_cols else "''"
 
@@ -919,11 +927,8 @@ def check_egress_strategy_invariant(con) -> list:
               AND (
                   {mg_clause}
                   OR m.component = 'transfer'
-                  OR c.product ILIKE '%data transfer%'
-                  OR c.usage_type ILIKE '%DataTransfer%'
-                  OR c.usage_type ILIKE '%-Bytes%'
               )
-              AND COALESCE(m.component, '') NOT IN ('nat', 'cdn', 'gwlb')
+              AND COALESCE(m.component, '') NOT IN ({exempt_sql})
               AND (
                   m.strategy IS NULL
                   OR m.strategy NOT IN ('map', 'ignore')

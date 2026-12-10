@@ -526,6 +526,18 @@
     ],
     "charge_types": [
       {
+        "id": "aurora_io",
+        "description": "Aurora/RDS per-I/O-request charge. Cloud SQL/AlloyDB bundle I/O into storage price -> ignore.",
+        "match": {
+          "any_field_re": "(IOUsage|I/?O[- ]?requests?|StorageIOUsage|Aurora:StorageIOUsage)"
+        },
+        "mechanic": "ignore",
+        "strategy": "ignore",
+        "fields": [],
+        "source_rule": "cloud_sql_bundles_io",
+        "source": "https://cloud.google.com/sql/pricing (verified 2026-12-10: no per-I/O line; I/O included in storage)"
+      },
+      {
         "id": "extended_support",
         "description": "Post-EOL engine-version surcharge (e.g. ExtendedSupport:Yr1-Yr2:MySQL8.0). Must precede instance_hour/storage.",
         "match": {
@@ -902,7 +914,7 @@
           },
           {
             "operation_re": "Infrequent Access|Glacier|Intelligent-Tiering|Deep Archive",
-            "exclude_operation_re": "Request|Retrieval|Data Returned|Select"
+            "exclude_operation_re": "Request|Data Returned|Select"
           }
         ],
         "mechanic": "object_storage",
@@ -1206,7 +1218,16 @@
             "required": true
           }
         ],
-        "source_rule": "redshift (Spectrum -> BigQuery on-demand analysis)"
+        "source_rule": "redshift (Spectrum -> BigQuery on-demand analysis)",
+        "strategy": "map",
+        "gcp_target": {
+          "service": "BigQuery",
+          "sku_name": "Analysis",
+          "rate_usd_tib": 6.25,
+          "tb_to_tib": 0.9095,
+          "unit": "TiBy",
+          "source": "https://cloud.google.com/bigquery/pricing (verified 2026-12-10: $6.25/TiB on-demand)"
+        }
       },
       {
         "id": "redshift_storage",
@@ -1229,7 +1250,17 @@
             "required": true
           }
         ],
-        "source_rule": "redshift (RMS managed storage -> BigQuery storage)"
+        "source_rule": "redshift (RMS managed storage -> BigQuery storage)",
+        "strategy": "map",
+        "gcp_target": {
+          "service": "BigQuery",
+          "sku_name": "Active Logical Storage",
+          "rate_usd_gib_hr": 3.1507e-05,
+          "rate_usd_gib_mo": 0.023,
+          "aws_rate_gb_mo": 0.024,
+          "unit": "GiBy.mo",
+          "source": "https://cloud.google.com/bigquery/pricing (verified 2026-12-10: Active Logical Storage ~$0.023/GiB-mo)"
+        }
       },
       {
         "id": "redshift_serverless",
@@ -1252,7 +1283,8 @@
             "required": true
           }
         ],
-        "source_rule": "redshift (Serverless RPU-hours -> BigQuery review)"
+        "source_rule": "redshift (Serverless RPU-hours -> BigQuery review)",
+        "assumptions_file": "redshift_slot_assumptions"
       },
       {
         "id": "redshift_concurrency_scaling",
@@ -1321,7 +1353,7 @@
         "id": "redshift_node",
         "description": "Provisioned Redshift node-hours (RA3/DC2) -> BigQuery review (Editions slots vs on-demand $/TiB).",
         "match": {
-          "usage_type_re": "Node:|NodeUsage|ra3\\.|dc2\\.|ds2\\.|rg\\."
+          "any_field_re": "Node:|Node\\s*Usage|ra3\\.|dc2\\.|ds2\\.|rg\\."
         },
         "mechanic": "redshift",
         "fields": [
@@ -1344,7 +1376,8 @@
             "required": true
           }
         ],
-        "source_rule": "redshift (Redshift node-hours -> BigQuery review)"
+        "source_rule": "redshift (Redshift node-hours -> BigQuery review)",
+        "assumptions_file": "redshift_slot_assumptions"
       },
       {
         "id": "redshift_other",
@@ -1472,7 +1505,7 @@
             "any_field_re": "storage"
           }
         ],
-        "mechanic": "block_storage",
+        "mechanic": "msk",
         "fields": [
           {
             "name": "gb_mo",
@@ -1487,7 +1520,7 @@
             "required": true
           }
         ],
-        "source_rule": "block_storage (msk branch, runs before data_transfer/msk)"
+        "source_rule": "msk"
       },
       {
         "id": "msk_data_transfer",
@@ -2262,13 +2295,14 @@
             "required": true
           }
         ],
-        "source_rule": "efs (EFS Provisioned Throughput -> bundled $0 ignore)"
+        "source_rule": "efs (EFS Provisioned Throughput -> bundled $0 ignore)",
+        "strategy": "ignore"
       },
       {
         "id": "efs_throughput_elastic",
         "description": "EFS Elastic Throughput read/write bytes / metered IO -> $0 (IGNORE on GCP; bundled into Filestore capacity).",
         "match": {
-          "usage_type_re": "(?i)data.?access|io.?request|meteredthroughput|elasticthroughput|meterediobytes"
+          "any_field_re": "(data.?access|io.?request|metered.?throughput|elastic.?throughput|meterediobytes)"
         },
         "mechanic": "efs",
         "fields": [
@@ -2285,7 +2319,8 @@
             "required": true
           }
         ],
-        "source_rule": "efs (EFS Elastic Throughput -> bundled $0 ignore)"
+        "source_rule": "efs (EFS Elastic Throughput -> bundled $0 ignore)",
+        "strategy": "ignore"
       },
       {
         "id": "efs_lifecycle_tiering",
@@ -2377,7 +2412,16 @@
             "required": true
           }
         ],
-        "source_rule": "efs (EFS Standard storage -> Filestore Regional/Zonal)"
+        "source_rule": "efs (EFS Standard storage -> Filestore Regional/Zonal)",
+        "strategy": "map",
+        "gcp_target": {
+          "service": "Cloud Filestore",
+          "sku_name": "Filestore Capacity Basic SSD (Premium)",
+          "sku_id": "C43E-3EA5-F42C",
+          "rate_usd_us": 0.3,
+          "unit": "GiBy.mo",
+          "source": "https://cloud.google.com/filestore/pricing (verified 2026-12-10: Basic SSD $0.30/GiB-mo US)"
+        }
       },
       {
         "id": "efs_other",
@@ -2635,7 +2679,13 @@
             "required": true
           }
         ],
-        "source_rule": "guardduty"
+        "source_rule": "guardduty",
+        "strategy": "passthrough",
+        "passthrough_reason": "no_gcp_equivalent",
+        "gcp_target": {
+          "service": "Security Command Center",
+          "source": "https://cloud.google.com/security-command-center/pricing (verified 2026-12-10)"
+        }
       }
     ]
   },
@@ -5150,6 +5200,38 @@
         "source_rule": "per_request (unit Count/Requests)"
       },
       {
+        "id": "cloudtrail_ingestion",
+        "description": "CloudTrail per-GB log ingestion -> Cloud Logging Log Storage cost ($0.50/GiB beyond free tier).",
+        "match": {
+          "any_field_re": "Ingestion-Bytes|Log.*Ingestion|DataEvents.*Bytes"
+        },
+        "mechanic": "per_request",
+        "strategy": "map",
+        "gcp_target": {
+          "service": "Cloud Logging",
+          "sku_name": "Log Storage cost",
+          "sku_id": "143F-A1B0-E0BE",
+          "rate_usd": 0.5,
+          "unit": "GiBy",
+          "source": "https://cloud.google.com/stackdriver/pricing (verified 2026-12-10: $0.50/GiB beyond 50 GiB free tier)"
+        },
+        "fields": [
+          {
+            "name": "usage_amount",
+            "cur_column": "lineItem/UsageAmount",
+            "source": "cur",
+            "required": true
+          },
+          {
+            "name": "region",
+            "cur_column": "product/region",
+            "source": "cur",
+            "required": true
+          }
+        ],
+        "source_rule": "cloudtrail_ingestion"
+      },
+      {
         "id": "cloudtrail_other",
         "description": "Blank-unit / free-tier event rows -> misc.",
         "match": {},
@@ -5549,55 +5631,12 @@
     "product_codes": [],
     "charge_types": [
       {
-        "id": "fargate_ephemeral",
-        "description": "Fargate Ephemeral Storage -> GKE Autopilot pod ephemeral storage requests.",
-        "match": {
-          "usage_type_re": "ephemeral"
-        },
-        "mechanic": "per_request",
-        "component": "ephemeral",
-        "allowed_target_families": [
-          "Storage",
-          "Ephemeral Storage"
-        ],
-        "disallowed_target_families": [
-          "Memory",
-          "RAM",
-          "Compute"
-        ],
-        "fields": [
-          {
-            "name": "gb_hours",
-            "cur_column": "lineItem/UsageAmount",
-            "source": "cur",
-            "required": true
-          },
-          {
-            "name": "region",
-            "cur_column": "product/region",
-            "source": "cur",
-            "required": true
-          }
-        ],
-        "source_rule": "per_request (Fargate Ephemeral Storage -> GKE Autopilot Ephemeral Storage)"
-      },
-      {
         "id": "fargate_vcpu",
         "description": "Fargate vCPU-Hours -> GKE Autopilot pod CPU requests.",
         "match": {
           "usage_type_re": "vCPU"
         },
         "mechanic": "per_request",
-        "component": "vcpu",
-        "allowed_target_families": [
-          "Compute",
-          "CPU"
-        ],
-        "disallowed_target_families": [
-          "Memory",
-          "Storage",
-          "Ephemeral Storage"
-        ],
         "fields": [
           {
             "name": "vcpu_hours",
@@ -5618,20 +5657,9 @@
         "id": "fargate_memory",
         "description": "Fargate GB-Hours -> GKE Autopilot pod memory requests.",
         "match": {
-          "usage_type_re": "GB-Hours|Memory",
-          "exclude_usage_type_re": "ephemeral"
+          "usage_type_re": "GB-Hours|Memory"
         },
         "mechanic": "per_request",
-        "component": "memory",
-        "allowed_target_families": [
-          "Memory",
-          "RAM"
-        ],
-        "disallowed_target_families": [
-          "Storage",
-          "Ephemeral Storage",
-          "Compute"
-        ],
         "fields": [
           {
             "name": "gb_hours",
@@ -5807,6 +5835,9 @@
         "description": "KMS customer keys -> Cloud KMS active SOFTWARE symmetric key versions ($0.06/key-version/mo vs AWS $1.00; HSM custom key stores are $1.00).",
         "match": {
           "usage_type_re": "Keys|Key-Months"
+        },
+        "fallback_match": {
+          "operation_re": "KMS key version|\\(\\S+ Keys\\)"
         },
         "mechanic": "per_request",
         "fields": [
@@ -6430,6 +6461,41 @@
           "confidence_max": 0.5,
           "guidance": "Amazon MQ managed message broker maps to self-hosted GCE broker or Cloud Tasks."
         }
+      }
+    ]
+  },
+  "detective": {
+    "display": "Amazon Detective",
+    "product_codes": [
+      "AmazonDetective"
+    ],
+    "charge_types": [
+      {
+        "id": "detective_all",
+        "description": "Per-GB data analyzed -> Security Command Center (passthrough).",
+        "match": {},
+        "mechanic": "passthrough",
+        "strategy": "passthrough",
+        "passthrough_reason": "no_gcp_equivalent",
+        "gcp_target": {
+          "service": "Security Command Center",
+          "source": "https://cloud.google.com/security-command-center/pricing (verified 2026-12-10)"
+        },
+        "fields": [
+          {
+            "name": "usage_amount",
+            "cur_column": "lineItem/UsageAmount",
+            "source": "cur",
+            "required": true
+          },
+          {
+            "name": "region",
+            "cur_column": "product/region",
+            "source": "cur",
+            "required": true
+          }
+        ],
+        "source_rule": "detective"
       }
     ]
   }

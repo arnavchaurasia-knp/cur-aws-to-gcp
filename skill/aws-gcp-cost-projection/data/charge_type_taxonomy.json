@@ -1,0 +1,30 @@
+{
+  "_meta": {
+    "purpose": "Closed vocabulary of charge-type FAMILIES. Each row's mechanic_group maps to exactly one family. Gates assert invariants per family. The authority on a row's family is the classifier/service_specs, never a downstream substring."
+  },
+  "families": {
+    "network_transfer": {
+      "members": [
+        "data_transfer"
+      ],
+      "invariant": "strategy IN ('map','ignore'); never passthrough/needs_reprice",
+      "exempt_components": [
+        "nat",
+        "cdn",
+        "gwlb"
+      ],
+      "note": "Real byte-movement egress/inter-region. GCP always has a network SKU or the row is bundled (ignore)."
+    },
+    "metered_analysis": {
+      "members": [
+        "guardduty",
+        "inspector",
+        "cloudtrail_data",
+        "detective",
+        "macie"
+      ],
+      "invariant": "none — per-GB SERVICE charges (events/data/log analyzed). May passthrough when no GCP SKU exists.",
+      "note": "Looks like transfer (ends in -Bytes) but is a per-GB processing fee for a managed service. The '-Bytes' suffix is a UNIT, not a transfer signal."
+    }
+  }
+}

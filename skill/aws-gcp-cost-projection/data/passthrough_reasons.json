@@ -40,6 +40,11 @@
       "label": "No rate in region",
       "description": "A GCP SKU was identified, but no rate is reachable in this region or global fallback."
     },
+    "no_deterministic_compute_equivalent": {
+      "kind": "intentional",
+      "label": "No deterministic compute equivalent",
+      "description": "Compute billing units are incompatible across clouds and no grounded assumption coefficient applies."
+    },
     "unresolved_sku": {
       "kind": "defect",
       "label": "No SKU resolved",

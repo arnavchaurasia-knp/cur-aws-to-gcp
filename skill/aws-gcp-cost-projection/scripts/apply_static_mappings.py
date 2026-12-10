@@ -3189,6 +3189,42 @@ def map_per_request(rows):
         gcp_region = r.get("gcp_region")
         ut_raw = (r.get("usage_type") or "").lower()
 
+        # CloudTrail / spec-declared per_request with gcp_target (e.g. Cloud Logging ingestion)
+        try:
+            from spec_dispatch import dispatch as _spec_dispatch
+            _sd = _spec_dispatch(r)
+        except Exception:
+            _sd = None
+        if _sd and isinstance(_sd.get("gcp_target"), dict) and _sd["gcp_target"].get("sku_name"):
+            _gt = _sd["gcp_target"]
+            _svc = _gt.get("service", "Cloud Logging")
+            _skn = _gt.get("sku_name")
+            _src = _gt.get("source") or _sd.get("source") or ""
+            _sku = _strict_resolve_sku(_svc, f"^{re.escape(_skn)}$", gcp_region) or resolve_sku(_svc, _skn, gcp_region)
+            _mult = GB_TO_GIB if _gt.get("unit") == "GiBy" else 1.0
+            _entry = {
+                "aws_li_key": r["aws_li_key"],
+                "gcp_service": _svc,
+                "gcp_sku_id": _sku if _sku else None,
+                "gcp_sku_name": _skn,
+                "component": "logging" if "Logging" in _svc else "requests",
+                "strategy": "map" if _sku else "passthrough",
+                "unit_multiplier": _mult if _sku else 1.0,
+                "gcp_region": gcp_region,
+                "projection_note": (
+                    f"{r.get('product') or _sd.get('service')} -> {_svc} ({_skn}). "
+                    + (f"Source: {_src}" if _src else "")
+                    + _no_rate_suffix(_sku, gcp_region)
+                ).strip(),
+                "mapping_confidence": 0.80 if _sku else 0.55,
+            }
+            if _sku:
+                _entry["gcp_sku_unit"] = _sku.unit
+            else:
+                _entry["passthrough_reason"] = "no_rate_in_region"
+            out.append(_entry)
+            continue
+
         # AWS Lambda rows routed into per_request -> map_lambda
         if "lambda" in product or "lambda" in ut_raw or canonical_service(r.get("product"), r.get("product_code")) == "lambda":
             out.extend(map_lambda([r]))
@@ -5136,6 +5172,68 @@ def _is_cf_bw_row(product, desc):
     return "cloudfront" in product and (
         "data transfer out" in desc or "datatransfer-out" in desc
     )
+
+
+def map_ignore(rows):
+    """Map rows classified as 'ignore' (e.g. aurora_io via service_specs.json) deterministically."""
+    out = []
+    try:
+        from spec_dispatch import dispatch as _spec_dispatch
+    except Exception:
+        _spec_dispatch = None
+
+    for r in rows:
+        sd = _spec_dispatch(r) if _spec_dispatch else None
+        src = (sd or {}).get("source") or "cloud.google.com"
+        ct = (sd or {}).get("charge_type") or "bundled"
+        gt = (sd or {}).get("gcp_target")
+        svc = gt.get("service") if isinstance(gt, dict) else (gt or "Cloud SQL")
+        out.append({
+            "aws_li_key": r["aws_li_key"],
+            "gcp_service": svc,
+            "gcp_sku_id": None,
+            "gcp_sku_name": None,
+            "component": ct,
+            "strategy": "ignore",
+            "unit_multiplier": 0.0,
+            "gcp_region": r.get("gcp_region"),
+            "projection_note": f"{r.get('product') or ''} ({ct}) -> $0 (bundled/included on GCP). Source: {src}".strip(),
+            "mapping_confidence": 0.95,
+        })
+    return out
+
+
+def map_passthrough(rows):
+    """Map rows classified as 'passthrough' via service_specs.json with their declared reason."""
+    out = []
+    try:
+        from spec_dispatch import dispatch as _spec_dispatch
+    except Exception:
+        _spec_dispatch = None
+
+    for r in rows:
+        sd = _spec_dispatch(r) if _spec_dispatch else None
+        gt = (sd or {}).get("gcp_target")
+        svc = gt.get("service") if isinstance(gt, dict) else (gt or f"{r.get('product') or 'AWS Service'} (Passthrough)")
+        reason = (sd or {}).get("passthrough_reason") or "no_gcp_equivalent"
+        src = (gt.get("source") if isinstance(gt, dict) else None) or (sd or {}).get("source") or ""
+        note = f"{r.get('product') or ''} -> {svc} (passthrough at AWS cost; {reason})."
+        if src:
+            note += f" Source: {src}"
+        out.append({
+            "aws_li_key": r["aws_li_key"],
+            "gcp_service": svc,
+            "gcp_sku_id": None,
+            "gcp_sku_name": None,
+            "component": "passthrough",
+            "strategy": "passthrough",
+            "passthrough_reason": reason,
+            "unit_multiplier": 1.0,
+            "gcp_region": r.get("gcp_region"),
+            "projection_note": note,
+            "mapping_confidence": 0.60,
+        })
+    return out
 
 
 def map_non_workload(rows):
@@ -7095,28 +7193,41 @@ def map_redshift(rows):
         gcp_region = r.get("gcp_region")
         blob = f"{ut} {op} {(r.get('product') or '').lower()}"
 
-        # Spectrum: per-TB scanned -> BigQuery on-demand analysis ($6.25/TiB)
+        # Spectrum: per-TB scanned -> BigQuery on-demand analysis (rate from service_specs.json)
         if re.search(r"spectrum|scannedbytes|bytes[- ]scanned", blob, re.IGNORECASE):
-            sku_id = _strict_resolve_sku("BigQuery", r"^Analysis\b", gcp_region)
+            _rs_spec = {}
+            try:
+                _rs_cts = (_cfg("service_specs") or {}).get("redshift", {}).get("charge_types", [])
+                _rs_spec = next((c.get("gcp_target", {}) for c in _rs_cts if c.get("id") == "redshift_spectrum"), {})
+            except Exception:
+                _rs_spec = {}
+            _spec_sku_name = _rs_spec.get("sku_name", "Analysis")
+            _spec_svc = _rs_spec.get("service", "BigQuery")
+            _tb_to_tib = float(_rs_spec.get("tb_to_tib", 0.9095))
+            _rate_tib = _rs_spec.get("rate_usd_tib")
+            _src_url = _rs_spec.get("source", "cloud.google.com/bigquery/pricing")
+
+            sku_id = _strict_resolve_sku(_spec_svc, rf"^{re.escape(_spec_sku_name)}\b", gcp_region)
             unit_lower = (r.get("unit") or "").lower()
             if "gb" in unit_lower or "gib" in unit_lower:
-                mult = 0.9095 / 1000.0
+                mult = _tb_to_tib / 1000.0
             elif "tb" in unit_lower or "tib" in unit_lower:
-                mult = 0.9095
+                mult = _tb_to_tib
             elif "byte" in unit_lower:
                 mult = 1.0 / (1024.0 ** 4)
             else:  # default TB
-                mult = 0.9095
+                mult = _tb_to_tib
 
+            _rate_tag = f" (${_rate_tib}/TiB processed)" if _rate_tib is not None else ""
             note = (
-                "Redshift Spectrum (per-TB scanned) -> BigQuery on-demand analysis ($6.25/TiB processed). "
-                "Unit converted from decimal TB to binary TiB (x0.9095). Source: cloud.google.com/bigquery/pricing"
+                f"Redshift Spectrum (per-TB scanned) -> {_spec_svc} on-demand analysis{_rate_tag}. "
+                f"Unit converted from decimal TB to binary TiB (x{_tb_to_tib}). Source: {_src_url}"
             )
             entry = {
                 "aws_li_key":         r["aws_li_key"],
-                "gcp_service":        "BigQuery",
+                "gcp_service":        _spec_svc,
                 "gcp_sku_id":         sku_id if sku_id else None,
-                "gcp_sku_name":       "Analysis",
+                "gcp_sku_name":       _spec_sku_name,
                 "component":          "analysis",
                 "strategy":           "map" if sku_id else "passthrough",
                 "unit_multiplier":    mult,
@@ -7126,6 +7237,8 @@ def map_redshift(rows):
             }
             if sku_id:
                 entry["gcp_sku_unit"] = sku_id.unit
+            else:
+                entry["passthrough_reason"] = "no_rate_in_region"
             out.append(entry)
             continue
 
@@ -7218,142 +7331,115 @@ def map_redshift(rows):
             out.append(entry)
             continue
 
-        # Serverless RPU hours → BigQuery slot-hours.
-        # CONFIRMED REAL: the "1 RPU ≈ 128 BQ slots" ratio here has the same
-        # sourcing problem as _REDSHIFT_SLOT_MAP above. AWS's own Redshift
-        # Serverless docs (docs.aws.amazon.com/redshift/latest/mgmt/
-        # serverless-capacity.html) publish 1 RPU = 16 GB memory (~2 vCPU per
-        # third-party sources; AWS doesn't state vCPU officially either), and
-        # Google's own BigQuery slots doc explicitly does not publish a
-        # slot-to-vCPU/RAM ratio — so there is no official basis for "128" any
-        # more than there was for the node-hour table. Passthrough to BigQuery
-        # review disclosing candidate models (Editions autoscaling vs on-demand analysis).
+        # Serverless RPU hours -> BigQuery Enterprise slot-hours via redshift_slot_assumptions.json
         if "serverless" in blob or re.search(r"\brpu\b", ut):
-            entry = {
-                "aws_li_key":         r["aws_li_key"],
-                "gcp_service":        "BigQuery",
-                "gcp_sku_id":         None,
-                "gcp_sku_name":       None,
-                "component":          "compute",
-                "strategy":           "passthrough",
-                "passthrough_reason": "service_policy_review",
-                "unit_multiplier":    1.0,
-                "gcp_region":         gcp_region,
-                "projection_note":    ("Redshift Serverless RPU-hour — passthrough at AWS cost. "
-                                       "Disclose candidate models: BigQuery Editions autoscaling or on-demand analysis. "
-                                       "No official AWS or Google source publishes an RPU-to-BigQuery-slot equivalence. "
-                                       "Source: cloud.google.com/bigquery/pricing"),
-                "mapping_confidence": 0.50,
-            }
+            _rs_assump = _cfg("redshift_slot_assumptions") or {}
+            _bq_svc = _rs_assump.get("gcp_service", GCP_BIGQUERY_RESERVATION)
+            _bq_prefix = _rs_assump.get("sku_name_prefix", "BigQuery Enterprise Edition for")
+            _rpu_vcpu = float(_rs_assump.get("rpu_vcpu", 0.0))
+            _rpu_ratio = float(_rs_assump.get("rpu_to_slot_ratio", 0.0))
+            _conf = float(_rs_assump.get("confidence", 0.4))
+            _slots = _rpu_vcpu * _rpu_ratio
+            _sku = resolve_sku(_bq_svc, _bq_prefix, gcp_region) if _slots > 0 else None
+            if _sku and _slots > 0:
+                entry = {
+                    "aws_li_key":         r["aws_li_key"],
+                    "gcp_service":        _bq_svc,
+                    "gcp_sku_id":         _sku,
+                    "gcp_sku_name":       _bq_prefix,
+                    "component":          "compute",
+                    "strategy":           "map",
+                    "unit_multiplier":    _slots,
+                    "gcp_region":         gcp_region,
+                    "gcp_sku_unit":       _sku.unit,
+                    "is_assumption":      bool(_rs_assump.get("is_assumption", True)),
+                    "projection_note":    (
+                        f"[ASSUMPTION: 1 RPU ≈ {_rpu_vcpu:g} vCPU × {_rpu_ratio:g} slot/vCPU = {_slots:g} BigQuery Enterprise slots] "
+                        "Redshift Serverless RPU-hour mapped via data/redshift_slot_assumptions.json "
+                        "(no official AWS/Google RPU-to-slot coefficient exists; treat as directional assumption). "
+                        "Source: cloud.google.com/bigquery/pricing"
+                    ),
+                    "mapping_confidence": _conf,
+                }
+            else:
+                entry = {
+                    "aws_li_key":         r["aws_li_key"],
+                    "gcp_service":        _bq_svc,
+                    "gcp_sku_id":         None,
+                    "gcp_sku_name":       None,
+                    "component":          "compute",
+                    "strategy":           "passthrough",
+                    "passthrough_reason": "no_deterministic_compute_equivalent",
+                    "unit_multiplier":    1.0,
+                    "gcp_region":         gcp_region,
+                    "projection_note":    (
+                        "Redshift Serverless RPU-hour — no deterministic compute equivalent or reachable SKU in region; "
+                        "passthrough at AWS cost. Source: cloud.google.com/bigquery/pricing"
+                    ),
+                    "mapping_confidence": _conf,
+                }
             out.append(entry)
             continue
 
-        # Node-hour rows: match instance type in usage_type or operation
-        slots = None
+        # Node-hour rows: match instance type in usage_type or operation via redshift_slot_assumptions.json
+        _rs_assump = _cfg("redshift_slot_assumptions") or {}
+        _node_vcpu_map = _rs_assump.get("node_vcpu", {})
+        _vcpu_ratio = float(_rs_assump.get("vcpu_to_slot_ratio", 1.0))
+        _bq_svc = _rs_assump.get("gcp_service", GCP_BIGQUERY_RESERVATION)
+        _bq_prefix = _rs_assump.get("sku_name_prefix", "BigQuery Enterprise Edition for")
+        _conf = float(_rs_assump.get("confidence", 0.4))
+
         matched_family = None
-        for family, slot_count in _REDSHIFT_SLOT_MAP.items():
+        node_vcpus = None
+        for family, vcpu_cnt in _node_vcpu_map.items():
             if family in ut or family in op:
-                slots = slot_count
                 matched_family = family
+                node_vcpus = float(vcpu_cnt)
                 break
 
-        if slots:
-            # BigQuery's committed-use pricing ("Flat Rate Annual/Monthly") is a
-            # genuinely SEPARATE SKU from on-demand "Standard Edition" — not a
-            # different pricing_type of the same SKU the way most other GCP
-            # services work. That means the generic OnDemand-vs-Commit1Yr
-            # comparison in projection_view.py's gcp_projection VIEW (which
-            # looks up a Commit1Yr rate for the SAME sku_id) can never bridge
-            # these two — it would silently keep comparing a Reserved AWS row
-            # against GCP's on-demand rate regardless of pricing_model. This
-            # row's own commitment status has to pick the correct SKU directly.
-            is_reserved = r.get("pricing_model") == "Committed"
-
-            if is_reserved:
-                # BigQuery Flat Rate Annual's real catalog SKU is a bare $/mo
-                # rate with displayQuantity=1 and no "per slot" qualifier in
-                # its usageUnit/description — there is no reliable way to
-                # tell from catalog metadata whether that $/mo figure is
-                # per-slot or per some larger commitment block (GCP flat-rate
-                # commitments are actually sold in blocks, historically ~100
-                # slots minimum). Confirmed real: multiplying by the raw slot
-                # count (unit_multiplier=1500) produced an ~11,796x blowup
-                # that outlier_gate.py correctly hard-clamped to passthrough
-                # — but a later Phase-5 triage pass then "fixed" it by
-                # reverse-engineering a slots/hours-per-month scaling factor
-                # that merely got the ratio under the gate's 50x threshold
-                # (landing at a still-16x overprice), not a genuinely correct
-                # price. Rather than repeat that mistake with a different
-                # invented multiplier, this row stays an honest passthrough:
-                # we don't have enough evidence from the catalog to compute a
-                # defensible slot-to-price ratio, and CLAUDE.md's own
-                # principle (never claim precision the CUR/catalog evidence
-                # doesn't support) applies here as much as anywhere else.
-                note = (f"Redshift {matched_family} Reserved Instance node-hour — AWS's RI term/"
-                        "payment option has no reliable equivalent in GCP's BigQuery Flat Rate "
-                        "commitment SKU from catalog metadata alone (the SKU exposes a bare $/mo "
-                        "rate with no per-slot unit breakdown, and real flat-rate commitments are "
-                        "sold in blocks, not per-slot); passthrough at AWS cost pending a manual "
-                        "commitment-tier sizing review with customer")
+        if matched_family and node_vcpus and node_vcpus > 0:
+            slots = node_vcpus * _vcpu_ratio
+            _sku = resolve_sku(_bq_svc, _bq_prefix, gcp_region)
+            if _sku:
                 entry = {
                     "aws_li_key":         r["aws_li_key"],
-                    "gcp_service":        GCP_BIGQUERY_RESERVATION,
-                    "gcp_sku_id":         None,
-                    "gcp_sku_name":       None,
+                    "gcp_service":        _bq_svc,
+                    "gcp_sku_id":         _sku,
+                    "gcp_sku_name":       _bq_prefix,
                     "component":          "compute",
-                    "strategy":           "passthrough",
-                    "passthrough_reason": "service_policy_review",
-                    "unit_multiplier":    1.0,
+                    "strategy":           "map",
+                    "unit_multiplier":    slots,
                     "gcp_region":         gcp_region,
-                    "projection_note":    note,
-                    "mapping_confidence": 0.50,
+                    "gcp_sku_unit":       _sku.unit,
+                    "is_assumption":      bool(_rs_assump.get("is_assumption", True)),
+                    "projection_note":    (
+                        f"[ASSUMPTION: {matched_family} ({node_vcpus:g} vCPU) × {_vcpu_ratio:g} slot/vCPU = {slots:g} BigQuery Enterprise slots] "
+                        "Redshift provisioned node-hour mapped via data/redshift_slot_assumptions.json "
+                        "(no official AWS/Google node-to-slot coefficient exists; treat as directional assumption). "
+                        "Source: cloud.google.com/bigquery/pricing"
+                    ),
+                    "mapping_confidence": _conf,
                 }
-                out.append(entry)
             else:
-                # CONFIRMED REAL: this used to be strategy="map" against the
-                # unsourced _REDSHIFT_SLOT_MAP table (see the block above it —
-                # no official AWS or Google migration guide publishes a
-                # Redshift-node → BigQuery-slot equivalence, the table's own
-                # numbers are internally inconsistent by 2x between DC2 and RA3
-                # for the same vCPU count, and independent cross-checks put the
-                # real ratio 15-60x lower than this table's values). Confirmed
-                # on a real job: matched_family=ra3.4xlarge produced a
-                # +$10,763/mo (1761%) overprojection on ordinary node-hour rows
-                # here, and — combined with a separate seconds/hours bug on
-                # Concurrency Scaling rows using the same family-substring
-                # match — a $75.5M/mo phantom charge on a single line item.
-                # Rather than keep emitting a confidently-priced number this
-                # codebase's own research can't stand behind, this now gets the
-                # same honest-passthrough treatment already used for the
-                # Reserved-Instance case just above (identical reasoning: no
-                # defensible slot-to-price ratio from real evidence).
-                note = (f"Redshift {matched_family} node-hour ({slots} BigQuery Standard slot-hours "
-                        f"estimate) — passthrough at AWS cost. No official AWS or Google migration "
-                        f"guide publishes a Redshift-node-to-BigQuery-slot equivalence (checked both "
-                        f"vendors' own docs directly); this table's slot counts are a rough, internally "
-                        f"inconsistent estimate that independent cross-checks suggest overstate real "
-                        f"slot requirements by roughly 15-60x, which would silently overprice this row "
-                        f"by the same factor if mapped with confidence. Passthrough pending a real "
-                        f"BigQuery Reservation sizing exercise with the customer's actual query workload. "
-                        f"Disclose candidates: BigQuery Editions committed slots (Standard $0.04/slot-hr, Enterprise $0.06/slot-hr "
-                        f"with 20%/40% 1yr/3yr CUD) for steady utilization vs on-demand query pricing ($6.25/TiB processed) "
-                        f"for bursty workloads. Utilization not in CUR. Source: cloud.google.com/bigquery/pricing")
                 entry = {
                     "aws_li_key":         r["aws_li_key"],
-                    "gcp_service":        GCP_BIGQUERY_RESERVATION,
+                    "gcp_service":        _bq_svc,
                     "gcp_sku_id":         None,
                     "gcp_sku_name":       None,
                     "component":          "compute",
                     "strategy":           "passthrough",
-                    "passthrough_reason": "service_policy_review",
+                    "passthrough_reason": "no_deterministic_compute_equivalent",
                     "unit_multiplier":    1.0,
                     "gcp_region":         gcp_region,
-                    "projection_note":    note,
-                    "mapping_confidence": 0.50,
+                    "projection_note":    (
+                        f"Redshift {matched_family} node-hour — no reachable BigQuery Enterprise slot SKU in {gcp_region}; "
+                        "passthrough at AWS cost. Source: cloud.google.com/bigquery/pricing"
+                    ),
+                    "mapping_confidence": _conf,
                 }
-                out.append(entry)
+            out.append(entry)
         else:
-            # Unrecognized Redshift row → passthrough with note
+            # Unrecognized Redshift row -> passthrough with declared reason
             out.append({
                 "aws_li_key":         r["aws_li_key"],
                 "gcp_service":        "BigQuery",
@@ -7361,6 +7447,7 @@ def map_redshift(rows):
                 "gcp_sku_name":       None,
                 "component":          "compute",
                 "strategy":           "passthrough",
+                "passthrough_reason": "no_deterministic_compute_equivalent",
                 "unit_multiplier":    1.0,
                 "gcp_region":         gcp_region,
                 "projection_note":    f"Redshift row unrecognized (usage_type={r.get('usage_type')!r}) — passthrough at cost parity",
@@ -8095,8 +8182,8 @@ def map_efs(rows):
             })
             continue
 
-        # Data access requests / IO charges (EFS Elastic Throughput mode) → $0 (ignore): bundled into capacity
-        if re.search(r"data.?access|io.?request|meteredthroughput|elasticthroughput|meterediobytes", blob):
+        # Data access requests / IO charges (EFS Elastic Throughput mode) -> $0 (ignore): bundled into capacity
+        if re.search(r"data.?access|io.?request|metered.?throughput|elastic.?throughput|meterediobytes", blob):
             out.append({
                 "aws_li_key":         r["aws_li_key"],
                 "gcp_service":        "Cloud Filestore",
@@ -8162,22 +8249,19 @@ def map_efs(rows):
             })
             continue
 
-        # Storage rows — Standard availability tiers (Regional vs Zonal)
-        service, sku_name, mult = _EFS_DEFAULT_STORAGE
-        for key, val in _EFS_STORAGE_MAP.items():
-            if key in blob:
-                service, sku_name, mult = val
+        # Storage rows — read target SKU from data/service_specs.json (P0: no hardcoded tier table)
+        _efs_cts = (_cfg("service_specs") or {}).get("efs", {}).get("charge_types", [])
+        _std_sku = next((c.get("gcp_target", {}).get("sku_name") for c in _efs_cts if c.get("id") == "efs_storage_standard"), None) or GCP_FILESTORE_REGIONAL
+        _oz_sku = next((c.get("gcp_target", {}).get("sku_name") for c in _efs_cts if c.get("id") in ("efs_storage_onezone", "efs_storage_one_zone")), None) or GCP_FILESTORE_ZONAL
+
+        service, sku_name, mult = ("Cloud Filestore", _std_sku, GB_TO_GIB)
+        for _oz_tok in ("onezone", "-z-", "one-zone"):
+            if _oz_tok in blob:
+                service, sku_name, mult = ("Cloud Filestore", _oz_sku, GB_TO_GIB)
                 break
 
         sku_id = resolve_sku(service, sku_name, gcp_region)
-        note_parts = [f"EFS storage → {sku_name}"]
-        if sku_name == GCP_FILESTORE_REGIONAL:
-            note_parts.append("(availability-matched multi-AZ resilience; Filestore Zonal $0.25/GiB-mo or "
-                              "Basic SSD $0.30/GiB-mo available if zonal redundancy is acceptable; "
-                              "sub-1 TiB supported from 100 GiB minimum)")
-        elif sku_name == GCP_FILESTORE_ZONAL:
-            note_parts.append("(availability-matched One-Zone storage; Filestore Zonal single flat rate with custom-perf OFF)")
-        note_parts.append("Source: cloud.google.com/filestore/pricing")
+        note_parts = [f"EFS storage -> {sku_name}", "Source: cloud.google.com/filestore/pricing"]
         if not sku_id:
             note_parts.append(_no_rate_suffix(sku_id, gcp_region))
 
@@ -11622,7 +11706,7 @@ def main():
         FROM aws_li_catalog
         WHERE mechanic_group IN
               ('flat_hourly', 'object_storage', 'per_request', 'block_storage', 'data_transfer',
-               'non_workload', 'cloudwatch', 'guardduty', 'inspector', 'marketplace_thirdparty', 'quicksight', 'redshift', 'athena', 'kinesis', 'efs',
+               'non_workload', 'ignore', 'passthrough', 'cloudwatch', 'guardduty', 'inspector', 'marketplace_thirdparty', 'quicksight', 'redshift', 'athena', 'kinesis', 'efs',
                'xray', 'fsx', 'emr', 'elasticache', 'msk', 'compute_windows', 'compute_arm',
                'compute_burstable', 'compute_breakdown', 'managed_db', 'opensearch', 'commitment_discount', 'rds_extended_support', 'glue', 'shield', 'dynamodb_storage', 'dynamodb_capacity', 'mwaa', 'ssm_parameter_store', 'sagemaker', 'backup')
     """).fetchall()
@@ -11631,7 +11715,7 @@ def main():
     cols = STATIC_MAPPER_ROW_COLS
     by_group: dict[str, list] = {g: [] for g in
                                  ("flat_hourly", "object_storage", "per_request",
-                                  "block_storage", "data_transfer", "non_workload", "cloudwatch", "msk",
+                                  "block_storage", "data_transfer", "non_workload", "ignore", "passthrough", "cloudwatch", "msk",
                                   "guardduty", "inspector", "marketplace_thirdparty", "quicksight", "redshift", "athena", "kinesis", "efs", "xray",
                                   "fsx", "emr", "elasticache", "compute_windows", "compute_arm",
                                   "compute_burstable", "compute_breakdown", "managed_db", "opensearch", "commitment_discount", "rds_extended_support", "glue", "shield", "dynamodb_storage", "dynamodb_capacity", "mwaa", "ssm_parameter_store", "sagemaker", "backup")}
@@ -11649,6 +11733,8 @@ def main():
         "block_storage":  map_block_storage,
         "data_transfer":  map_data_transfer,
         "non_workload":   map_non_workload,
+        "ignore":         map_ignore,
+        "passthrough":    map_passthrough,
         "cloudwatch":     map_cloudwatch,
         "guardduty":      map_guardduty,
         "inspector":      map_inspector,

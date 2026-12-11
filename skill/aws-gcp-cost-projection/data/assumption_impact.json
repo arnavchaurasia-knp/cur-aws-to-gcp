@@ -231,6 +231,18 @@
       ],
       "mapper": "currency_utils.resolve_fx",
       "decision_it_changes": "Maximum allowable staleness in days for FX rates before flagging [fx-stale] diagnostic."
+    },
+    "efs_filestore_min_tb": {
+      "services": [
+        "AmazonEFS"
+      ],
+      "charge_types": [
+        "efs_storage_standard",
+        "efs_storage_ia",
+        "efs_storage_archive"
+      ],
+      "mapper": "apply_static_mappings.map_efs",
+      "decision_it_changes": "EFS -> Cloud Filestore: Filestore requires provisioned capacity (1 TB minimum per instance) and has no Infrequent-Access tier."
     }
   }
 }

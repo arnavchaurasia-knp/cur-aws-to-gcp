@@ -132,6 +132,9 @@ def _row_matches_impact(row: dict[str, Any], key: str, impact: dict[str, Any]) -
             and ("writecapacityunit" in usage_type or "wcu" in usage_type or "write capacity" in operation)
         )
 
+    if key == "efs_filestore_min_tb":
+        return canon in ("efs", "amazonefs") or "efs" in product.lower() or "elastic file system" in product.lower()
+
     # Generic charge-type match
     for ct in charge_types:
         if ct in mechanic_rule or ct in mechanic_group:

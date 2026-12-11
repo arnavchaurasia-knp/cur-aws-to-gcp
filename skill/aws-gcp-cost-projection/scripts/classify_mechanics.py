@@ -180,6 +180,18 @@ def _has_instance_type(text: str | None) -> bool:
 # specific prefix literal).
 
 
+_FREE_UT_PATTERNS = [
+    re.compile(e["usage_type_re"])
+    for e in ((_cfg("gcp_free_usage_types") or {}).get("entries") or [])
+    if e.get("usage_type_re")
+]
+
+
+def _is_gcp_free_usage_type(r: dict) -> bool:
+    ut = r.get("usage_type") or ""
+    return bool(ut and any(p.search(ut) for p in _FREE_UT_PATTERNS))
+
+
 RULES = [
     (
         # Negative-cost rows are credits, refunds, RI/SP negations — no GCP equivalent.
@@ -215,6 +227,13 @@ RULES = [
             or _ilike(r["product"], "Discounts")
             or _ilike(r["product"], "CK Discounts")
         ),
+    ),
+    (
+        # Verified $0-GCP-equivalent usage types (data/gcp_free_usage_types.json).
+        # Must precede service-level rules (cloudwatch, object_storage, kinesis, etc.)
+        # so they emit strategy='ignore' instead of falling to passthrough/parity.
+        "ignore",
+        _is_gcp_free_usage_type,
     ),
     (
         "cloudwatch",
@@ -522,6 +541,14 @@ RULES = [
                 or _ilike(r["product"], "Aurora")
                 or _ilike(r["product"], "DocumentDB")
                 or r.get("canonical") in ("rds", "aurora", "documentdb")
+                # Non-CUR bills (PDF/console) often arrive with product='' / canonical=None.
+                # The "db." instance prefix is RDS-specific (ElastiCache uses "cache.",
+                # MSK "kafka."), so recover RDS identity from it — otherwise an RDS
+                # instance row (e.g. InstanceUsage:db.m5.xlarge) falls through to the
+                # generic compute path and is mis-targeted to Compute Engine instead of
+                # Cloud SQL.
+                or _re(r.get("usage_type", ""), r":db\.[a-z0-9]")
+                or _re(r.get("instance_type", ""), r"^db\.[a-z0-9]")
             )
             # Aurora Serverless v2 bills in ACU-Hrs; include alongside instance Hrs.
             # ElastiCache excluded — has its own static elasticache handler below.
@@ -896,6 +923,16 @@ RULES = [
             or _ilike(r["product"], "Security Hub")
             or _ilike(r["product"], "SecurityHub")
             or r.get("canonical") in ("guardduty", "securityhub")
+            # Non-CUR bills (PDF/console exports) often arrive with product='' so the
+            # name checks above miss. Fall back to GuardDuty-specific usage_type tokens
+            # (threat-detection event analysis) so these rows reach map_guardduty's
+            # SCC passthrough instead of being LLM-guessed onto an unrelated GCS
+            # object-operations SKU (observed: PaidEventsAnalyzed / Kubernetes audit
+            # logs mis-mapped to "SCC Class B Operations", a fake ~94% "saving").
+            or _re(r.get("usage_type", ""),
+                   r"KubernetesAuditLogsAnalyzed|RuntimeMonitoring|"
+                   r"PaidEventsAnalyzed(?!-Bytes)|"
+                   r"(S3Data|RDSLogin|Lambda)EventsAnalyzed")
         ),
     ),
     (
@@ -1181,7 +1218,10 @@ RULES = [
                     # product name to bare "Amazon S3" though, so word-boundary
                     # match "S3" as a whole token, not a substring.
                     (_re(r["product"], r"\bS3\b") or _ilike(r["product"], "Simple Storage")
-                     or r.get("canonical") == "s3")
+                     or r.get("canonical") == "s3"
+                     or _ilike(r["product"], "Container Registry")
+                     or _ilike(r["product"], "EC2ContainerRegistry")
+                     or r.get("canonical") == "ecr")
                     and not _ilike(r["product"], "Lambda")
                 )
                 # Confirmed real: a row with product="Amazon Elastic Block

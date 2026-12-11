@@ -8,7 +8,7 @@ import os
 import sys
 
 import duckdb
-from config_loader import load_report_settings, load_assumptions
+from config_loader import load_report_settings, load_assumptions, get_provenance_stamp
 from assumptions_impact import load_assumption_impact
 from currency_utils import load_currency_info
 from license_split import get_aws_license_split
@@ -895,6 +895,12 @@ def _write_summary_header(ws, summary, title_text="AWS → GCP Cloud Cost Analys
     )
     meta_cell = ws.cell(row=row_idx, column=1, value=meta_line)
     meta_cell.font = Font(name="Arial", size=10, color="5F6368")
+    row_idx += 1
+
+    prov = get_provenance_stamp()
+    prov_line = f"Provenance: Code SHA {prov['git_sha']}  ·  Catalog {prov['catalog_version']}  ·  Generated {prov['generated_at']}"
+    prov_cell = ws.cell(row=row_idx, column=1, value=prov_line)
+    prov_cell.font = Font(name="Arial", size=9, color="5F6368")
     row_idx += 1
 
     legend_line = "† AWS cost shown is amortized (actual spend); no public on-demand rate was available to reconstruct, so this row is not on-demand.  * Reconstructed on-demand estimate."

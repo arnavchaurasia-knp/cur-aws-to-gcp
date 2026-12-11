@@ -1,0 +1,40 @@
+{
+  "_meta": {
+    "description": "AWS usage types with verified $0 GCP equivalent (official pricing pages confirm no corresponding GCP charge; never derived from $0 catalog SKUs).",
+    "verified_date": "2026-12-11"
+  },
+  "entries": [
+    {
+      "id": "s3_tag_storage",
+      "usage_type_re": "(?i)TagStorage-TagHrs",
+      "gcp_service": "Cloud Storage",
+      "component": "storage",
+      "source_url": "https://cloud.google.com/storage/pricing",
+      "note": "S3 object tag storage -> $0 [no GCP charge] (Cloud Storage labels/metadata are free; cloud.google.com/storage/pricing)"
+    },
+    {
+      "id": "route53_resolver_eni",
+      "usage_type_re": "(?i)ResolverNetworkInterface(?:-SecurityEnabled)?",
+      "gcp_service": "Cloud DNS",
+      "component": "dns",
+      "source_url": "https://cloud.google.com/dns/pricing",
+      "note": "Route 53 Resolver endpoint hour -> $0 [no GCP charge] (Cloud DNS has no resolver-endpoint-hour charge; forwarding billed as zones+queries; cloud.google.com/dns/pricing)"
+    },
+    {
+      "id": "kinesis_ondemand_stream",
+      "usage_type_re": "(?i)OnDemandStreamHr",
+      "gcp_service": "Cloud Pub/Sub",
+      "component": "streaming",
+      "source_url": "https://cloud.google.com/pubsub/pricing",
+      "note": "Kinesis On-Demand stream hour -> $0 [no GCP charge] (Pub/Sub has no stream/capacity fee; throughput-only; cloud.google.com/pubsub/pricing)"
+    },
+    {
+      "id": "cloudwatch_get_metric_data",
+      "usage_type_re": "(?i)GetMetricData",
+      "gcp_service": "Cloud Monitoring",
+      "component": "monitoring",
+      "source_url": "https://cloud.google.com/stackdriver/pricing",
+      "note": "CloudWatch GetMetricData read API -> $0 [no GCP charge] (Cloud Monitoring read API is free; only ingestion billed; cloud.google.com/stackdriver/pricing)"
+    }
+  ]
+}

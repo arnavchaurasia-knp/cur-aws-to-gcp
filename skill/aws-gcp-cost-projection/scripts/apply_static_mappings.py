@@ -436,7 +436,7 @@ FLAT_HOURLY_MAP = [
      "Networking", r"Network Connectivity Center Spoke Hours VPC Network Spoke", 1.0),
     # EKS cluster management fee $0.10/hr → GKE cluster management fee $0.10/hr (parity).
     # Route to "Zonal Kubernetes Clusters" SKU; Regional EKS clusters are rare in CUR.
-    (r"AmazonEKS|EKS.*Hours|EKSCluster|Elastic Container Service for Kubernetes",
+    (r"AmazonEKS|EKS.*Hours|EKSCluster|CreateOperation|Elastic Container Service for Kubernetes",
      "Kubernetes Engine", r"Zonal Kubernetes Clusters", 1.0),
     # VPC idle/allocated (but not in-use) public IPv4: CUR usage_type is
     # "PublicIPv4:IdleAddress" or operation is "AllocateAddressVPC".
@@ -2445,6 +2445,34 @@ def map_object_storage(rows):
                 )
             if m:
                 gcp_region = _UT_PREFIX_TO_GCP.get(m.group(1).lower(), gcp_region)
+
+        # D3: Amazon ECR repository storage (TimedStorage-ByteHrs) -> Artifact Registry Storage ($0.10/GiB-mo)
+        _prod_str = (r.get("product") or "").lower()
+        if ("container registry" in _prod_str or "ec2containerregistry" in _prod_str or canonical_service(r.get("product"), r.get("product_code")) == "ecr"):
+            _ar_sku_name = "Artifact Registry Storage"
+            _ar_sku = resolve_sku("Artifact Registry", _ar_sku_name, gcp_region)
+            _ar_entry = {
+                "aws_li_key":         r["aws_li_key"],
+                "gcp_service":        "Artifact Registry",
+                "gcp_sku_id":         _ar_sku if _ar_sku else None,
+                "gcp_sku_name":       _ar_sku_name,
+                "component":          "storage",
+                "strategy":           "map" if _ar_sku else "passthrough",
+                "unit_multiplier":    GB_TO_GIB,
+                "gcp_region":         gcp_region,
+                "projection_note":    (
+                    f"Amazon ECR repository storage -> {_ar_sku_name} ($0.10/GiB-mo parity; "
+                    f"source: https://cloud.google.com/artifact-registry/pricing)"
+                    + _no_rate_suffix(_ar_sku, gcp_region)
+                ),
+                "mapping_confidence": 0.90 if _ar_sku else 0.60,
+            }
+            if _ar_sku:
+                _ar_entry["gcp_sku_unit"] = _ar_sku.unit
+            else:
+                _ar_entry["passthrough_reason"] = "no_rate_in_region"
+            mapped.append(_ar_entry)
+            continue
 
         # ── Pass 1: structured usage_type code lookup ────────────────────────
         result = _s3_route_usage_type(usage_type_lower)
@@ -5298,14 +5326,35 @@ def _is_cf_bw_row(product, desc):
 
 
 def map_ignore(rows):
-    """Map rows classified as 'ignore' (e.g. aurora_io via service_specs.json) deterministically."""
+    """Map rows classified as 'ignore' (e.g. aurora_io via service_specs.json,
+    or verified $0-GCP-equivalent usage types via gcp_free_usage_types.json) deterministically."""
     out = []
+    free_entries = (_cfg("gcp_free_usage_types") or {}).get("entries") or []
     try:
         from spec_dispatch import dispatch as _spec_dispatch
     except Exception:
         _spec_dispatch = None
 
     for r in rows:
+        ut = r.get("usage_type") or ""
+        free_match = next(
+            (e for e in free_entries if e.get("usage_type_re") and re.search(e["usage_type_re"], ut)),
+            None,
+        )
+        if free_match:
+            out.append({
+                "aws_li_key": r["aws_li_key"],
+                "gcp_service": free_match.get("gcp_service") or "No GCP Charge",
+                "gcp_sku_id": None,
+                "gcp_sku_name": None,
+                "component": free_match.get("component") or "no_gcp_charge",
+                "strategy": "ignore",
+                "unit_multiplier": 0.0,
+                "gcp_region": r.get("gcp_region"),
+                "projection_note": free_match.get("note") or f"{ut} -> $0 [no GCP charge]. Source: {free_match.get('source_url', '')}",
+                "mapping_confidence": 0.95,
+            })
+            continue
         sd = _spec_dispatch(r) if _spec_dispatch else None
         src = (sd or {}).get("source") or "cloud.google.com"
         ct = (sd or {}).get("charge_type") or "bundled"
@@ -5532,10 +5581,10 @@ def map_guardduty(rows):
         product = (r.get("product") or "").lower()
         if "security hub" in product or "securityhub" in product:
             note = ("AWS Security Hub → Security Command Center Standard; "
-                    "pricing model differs (per-finding vs per-asset/mo); passthrough at cost parity")
+                    "SCC is workload/quote-priced; parity is a placeholder — verify with a GCP quote")
         else:
             note = ("Amazon GuardDuty → Security Command Center Premium; "
-                    "pricing model differs (per-GB-analyzed vs per-asset/mo); passthrough at cost parity")
+                    "SCC is workload/quote-priced; parity is a placeholder — verify with a GCP quote")
         out.append({
             "aws_li_key":         r["aws_li_key"],
             "gcp_service":        "Security Command Center",
@@ -6236,18 +6285,16 @@ def map_inspector(rows):
         ut = (r.get("usage_type") or "").lower()
         if re.search(r"ecr|image.?scan", ut):
             note = ("Amazon Inspector (ECR image scanning) → Security Command Center Premium; "
-                    "pricing model differs (per-image-scanned/mo vs per-asset-under-management/mo); "
-                    "passthrough at cost parity")
+                    "SCC is workload/quote-priced; parity is a placeholder — verify with a GCP quote")
         elif re.search(r"lambda", ut):
             note = ("Amazon Inspector (Lambda function scanning) → Security Command Center Premium; "
-                    "pricing model differs (per-function-scanned/mo vs per-asset/mo); passthrough at cost parity")
+                    "SCC is workload/quote-priced; parity is a placeholder — verify with a GCP quote")
         elif re.search(r"ec2|instance", ut):
             note = ("Amazon Inspector (EC2 instance scanning) → Security Command Center Premium; "
-                    "pricing model differs (per-instance-scanned/mo vs per-asset/mo); passthrough at cost parity")
+                    "SCC is workload/quote-priced; parity is a placeholder — verify with a GCP quote")
         else:
             note = ("Amazon Inspector → Security Command Center Premium; "
-                    "pricing model differs (per-resource-scanned vs per-asset-under-management/mo); "
-                    "passthrough at cost parity")
+                    "SCC is workload/quote-priced; parity is a placeholder — verify with a GCP quote")
         out.append({
             "aws_li_key":         r["aws_li_key"],
             "gcp_service":        "Security Command Center",
@@ -8305,6 +8352,7 @@ def map_efs(rows):
             continue
 
         # Storage rows — read target SKU from data/service_specs.json (P0: no hardcoded tier table)
+        _efs_min_tb = float((load_assumptions() or {}).get("efs_filestore_min_tb", 1.0))
         _efs_cts = (_cfg("service_specs") or {}).get("efs", {}).get("charge_types", [])
         _std_sku = next((c.get("gcp_target", {}).get("sku_name") for c in _efs_cts if c.get("id") == "efs_storage_standard"), None) or GCP_FILESTORE_REGIONAL
         _oz_sku = next((c.get("gcp_target", {}).get("sku_name") for c in _efs_cts if c.get("id") in ("efs_storage_onezone", "efs_storage_one_zone")), None) or GCP_FILESTORE_ZONAL
@@ -8316,7 +8364,10 @@ def map_efs(rows):
                 break
 
         sku_id = resolve_sku(service, sku_name, gcp_region)
-        note_parts = [f"EFS storage -> {sku_name}", "Source: cloud.google.com/filestore/pricing"]
+        note_parts = [
+            f"EFS storage -> {sku_name} (assumption efs_filestore_min_tb={_efs_min_tb:g} TB provisioned min; sub-1TB volumes round up on Filestore)",
+            "Source: cloud.google.com/filestore/pricing",
+        ]
         if not sku_id:
             note_parts.append(_no_rate_suffix(sku_id, gcp_region))
 
@@ -9967,24 +10018,17 @@ _WIN_EC2_SPECS: dict[str, tuple[int, float]] = {
     "r6i.4xlarge": (16, 128.0), "r6i.8xlarge": (32, 256.0), "r6i.12xlarge": (48, 384.0),
 }
 
-# Windows Server license SKU. Previously hardcoded to Datacenter Edition
-# ("9597-C24E-C305", "...Datacenter Edition (CPU cost)", scaled per-vCPU) —
-# but AWS's generic "License Included" Windows product (no "Datacenter"
-# anywhere in the product/operation text) is Standard edition, not
-# Datacenter (Datacenter is a distinct, pricier AWS SKU/BYOL scenario, always
-# named explicitly when it applies). Confirmed via find-sku.sh: the real
-# Standard Edition SKU ("Licensing Fee for Windows Server 2019 Standard
-# Edition on VM") is billed FLAT per VM-hour ("on VM"), not per-vCPU like
-# Datacenter's "(CPU cost)" variant — using the wrong edition AND scaling it
-# by vCPU count double-counted the gap, confirmed real: a 2-vCPU t2.medium
-# Windows row that should cost ~$0.046/h flat for licensing was being priced
-# at $0.046 × 2 = $0.092/h, roughly doubling the license component alone.
+# Windows Server Standard Edition license SKU ("Licensing Fee for Windows
+# Server 2019 Standard Edition on VM", SKU 1991-54F9-2129).
+# Official pricing (https://cloud.google.com/compute/disks-image-pricing,
+# verified 2026-12-11): Windows Server is billed at $0.046 USD/hour per
+# visible vCPU (flat $0.023/h applies only to f1-micro/g1-small).
+# Accordingly, map_compute_windows() emits unit_multiplier = float(vcpu).
 #
 # Hardcoding the "2019" year has no cost-accuracy impact regardless of the
-# AWS bill's actual Windows version: confirmed via find-sku.sh that every
-# Standard Edition "on VM" SKU (2008, 2008 R2, 2012, 2012 R2, 2016, 2019,
-# 2022) is priced identically at $0.046/h flat — GCP doesn't price this
-# license by version.
+# AWS bill's actual Windows version: every Standard Edition SKU (2008..2022)
+# is priced identically at $0.046/vCPU-h — GCP doesn't price this license by
+# version.
 #
 # A genuinely cheaper option — BYOL (Bring Your Own License), $0.00/h — also
 # exists in the real catalog, but is NEVER silently assumed here: CUR data
@@ -9999,8 +10043,11 @@ _WIN_BYOL_NOTE = (" [if you hold an eligible portable Windows Server license via
                   "Software Assurance/License Mobility, GCP's BYOL licensing option is $0/h — "
                   "verify eligibility with customer, not inferable from AWS billing data alone]")
 
-# SQL Server license SKUs on Compute Engine (flat per-VM-hour, not per-vCPU).
-# GCP uses two tiers: 1–4 vCPU and >4 vCPU. Source: GCP billing catalog.
+# SQL Server license SKUs on Compute Engine
+# (https://cloud.google.com/compute/disks-image-pricing, verified 2026-12-11).
+# Two-SKU design for Standard Edition ($0.1200 USD per core/hour, 4-core min):
+#   - 1-4 vCPU: $0.48/h flat 4-core minimum SKU 6B90-18D5-E700 (unit_multiplier = 1.0)
+#   - >4 vCPU:  $0.12/h per-vCPU SKU F685-956C-2D64 (unit_multiplier = float(vcpu))
 # Standard edition: 2019 SKUs used as the canonical year-independent proxy
 # (GCP prices Standard identically across 2014/2016/2017/2019/2022/2025).
 _SQL_STD_SKU_LE4  = "6B90-18D5-E700"   # SQL Server 2019 Standard on VM, 1-4 vCPU
@@ -10039,11 +10086,11 @@ def map_compute_windows(rows: list[dict]) -> list[dict]:
     Emits three or four components per row:
       core       — E2/N2D vCPU-hours (same as Linux compute_breakdown)
       ram        — E2/N2D RAM GiB-hours
-      license    — Windows Server 2019 Standard Edition license ($0.046/VM-h flat)
-      sql_license — SQL Server license when product/operation mentions SQL Server
+      license    — Windows Server 2019 Standard Edition license ($0.046/vCPU-h, scaled by vCPU)
+      sql_license — SQL Server license when product/operation mentions SQL Server ($0.48/h 1-4 vCPU min; $0.12/vCPU-h >4 vCPU)
 
     The license components use global SKUs so gcp_region does not affect the rate.
-    For instance types not in _WIN_EC2_SPECS, falls back to passthrough.
+    Falls back through _EC2_TYPES and row vCPU/RAM fields before passthrough.
     """
     out: list[dict] = []
     for r in rows:
@@ -10486,7 +10533,7 @@ def _license_entries(r, aws_key, gcp_region, vcpus, ram):
             "gcp_sku_id": _WIN_LICENSE_SKU,
             "gcp_sku_name": "Windows Server 2019 Standard Edition license",
             "component": "license",
-            "strategy": "map", "unit_multiplier": float(vcpus or 1), "gcp_region": gcp_region,
+            "strategy": "map", "unit_multiplier": float(vcpus or 1), "gcp_region": gcp_region,  # non-derivable: Windows Server license billed per-vCPU ($0.046/vCPU-h, = Datacenter (CPU cost) SKU); floor 1 vCPU for shared-core
             "gcp_sku_unit": "h",
             "projection_note": (
                 f"Deterministic Windows Server license: $0.046/vCPU-h × {vcpus} vCPU "

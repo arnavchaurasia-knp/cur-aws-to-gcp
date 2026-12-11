@@ -22,7 +22,8 @@
     "dynamodb_rcu_to_reads_sec": 1.0,
     "dynamodb_wcu_to_writes_sec": 1.0,
     "rds_iops_included_in_storage": 1.0,
-    "fx_max_staleness_days": 7.0
+    "fx_max_staleness_days": 7.0,
+    "efs_filestore_min_tb": 1.0
   },
   "categories": {
     "glue_dpu_vcpu": "compute_sizing",
@@ -43,6 +44,7 @@
     "dynamodb_rcu_to_reads_sec": "storage",
     "dynamodb_wcu_to_writes_sec": "storage",
     "rds_iops_included_in_storage": "storage",
-    "fx_max_staleness_days": "pricing_policy"
+    "fx_max_staleness_days": "pricing_policy",
+    "efs_filestore_min_tb": "storage"
   }
 }

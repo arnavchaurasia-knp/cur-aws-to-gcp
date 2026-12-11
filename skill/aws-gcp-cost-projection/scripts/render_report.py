@@ -509,7 +509,7 @@ CSS = """
   ul.method { margin: 6px 0; padding-left: 20px; font-size: 13px; line-height: 1.8; }
   .fc-header {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 12px 36px; background: #fff;
+    padding: 12px 36px; border-bottom: 1px solid #e8eaed; background: #fff;
   }
   .fc-logo-link { display: flex; align-items: center; gap: 10px; text-decoration: none; }
   .fc-tagline { font-size: 10px; color: #80868B; margin-top: 2px; letter-spacing: 0.4px; }
@@ -2394,6 +2394,9 @@ def main():
         else _verdict_sentence(aws_grand, gcp_grand_od, gcp_grand_1yr, gcp_grand_3yr)
     )
 
+    from config_loader import get_provenance_stamp as _get_prov
+    _prov = _get_prov()
+
     page = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -2411,7 +2414,13 @@ def main():
   <a href="https://www.facets.cloud/" target="_blank" rel="noopener" class="fc-logo-link">
     {_FC_LOGO_FULL}
   </a>
+  <div class="fc-right">
+    <div class="fc-badge">AWS → GCP Migration Analysis</div>
+    <div class="fc-prepared">Prepared for <b>{_html.escape(customer_name)}</b> &nbsp;·&nbsp; {now.strftime('%B %Y')}</div>
+    <div class="fc-provenance" style="font-size:10px;color:#5F6368;margin-top:2px">Code: {_html.escape(_prov['git_sha'])} &nbsp;·&nbsp; Catalog: {_html.escape(_prov['catalog_version'])} &nbsp;·&nbsp; {_html.escape(_prov['generated_at'])}</div>
+  </div>
 </header>
+<div class="fc-divider"></div>
 
 <!-- ── report body ── -->
 <div class="page-body">

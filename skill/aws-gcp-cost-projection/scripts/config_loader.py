@@ -280,3 +280,41 @@ def load_report_settings(job_dir: str | None = None) -> dict:
     except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError, TypeError):
         pass
     return {}
+
+
+def get_provenance_stamp() -> dict[str, str]:
+    """Return pipeline provenance metadata (git SHA, catalog version, UTC timestamp)."""
+    import datetime
+    import subprocess
+
+    git_sha = "unknown"
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=os.path.dirname(_DATA_DIR),
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).decode("utf-8", errors="replace").strip() or "unknown"
+    except Exception:
+        pass
+
+    catalog_version = "unknown"
+    meta_path = os.path.join(_DATA_DIR, "CATALOG_META.json")
+    try:
+        with open(meta_path, encoding="utf-8") as f:
+            cm = json.load(f)
+        catalog_version = str(
+            cm.get("catalog_version")
+            or cm.get("version")
+            or (cm.get("fetched_at") or "").split("T")[0]
+            or "unknown"
+        )
+    except Exception:
+        pass
+
+    generated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "git_sha": git_sha,
+        "catalog_version": catalog_version,
+        "generated_at": generated_at,
+    }
